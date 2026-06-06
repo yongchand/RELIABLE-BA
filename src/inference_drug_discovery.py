@@ -1,5 +1,5 @@
 """
-Inference script for Drug Discovery MoNIG
+Inference script for RELIABLE-BA
 Analyzes expert trustworthiness and predictions for each sample
 """
 import argparse
@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from src.drug_dataset_emb import DrugDiscoveryDatasetEmb
+from src.drug_dataset_emb import DrugDiscoveryDatasetEmb, resolve_split_ids
 from src.drug_models_emb import (
     DrugDiscoveryMoNIGEmb, DrugDiscoveryNIGEmb, DrugDiscoveryGaussianEmb,
     DrugDiscoveryBaselineEmb, DrugDiscoveryDeepEnsemble, DrugDiscoveryMCDropout,
@@ -21,7 +21,8 @@ from src.drug_models_emb import (
     DrugDiscoverySoftmaxMoE,
     DrugDiscoveryDeepEnsembleMVE,
     DrugDiscoverySVGP, DrugDiscoverySWAG,
-    DrugDiscoveryConsensusScoring, DrugDiscoveryEnsembleScoring
+    DrugDiscoveryConsensusScoring, DrugDiscoveryEnsembleScoring,
+    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble
 )
 from src.utils import moe_nig
 
@@ -236,7 +237,8 @@ def inference_general(model, loader, device, model_type, expert_indices=None):
             embeddings = embeddings.to(device)
             labels = labels.cpu().numpy()
             
-            if model_type in ['DeepEnsemble', 'MCDropout', 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG', 'ConsensusScoring', 'EnsembleScoring']:
+            if model_type in ['DeepEnsemble', 'MCDropout', 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG', 'ConsensusScoring', 'EnsembleScoring',
+                            'Stacking', 'LearnedWeightEnsemble']:
                 mu, std = model(expert_scores, embeddings)
                 predictions = mu.cpu().numpy()
                 uncertainties = std.cpu().numpy()
@@ -289,12 +291,26 @@ def main():
                        help='Which split to run inference on')
     parser.add_argument('--batch_size', type=int, default=64,
                        help='Batch size')
+
+    # Split ID-list files (must match training). If all three exist they define a
+    # fixed split; otherwise a deterministic auto-split by ComplexID is reproduced
+    # from --csv_path using --split_ratios and --seed (same logic as training).
+    parser.add_argument('--train_ids', type=str, default='data/train_pdbs.csv',
+                       help='Path to train complex-ID list (default: data/train_pdbs.csv)')
+    parser.add_argument('--valid_ids', type=str, default='data/validation_pdbs.csv',
+                       help='Path to validation complex-ID list (default: data/validation_pdbs.csv)')
+    parser.add_argument('--test_ids', type=str, default='data/test_pdbs.csv',
+                       help='Path to test complex-ID list (default: data/test_pdbs.csv)')
+    parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
+                       metavar=('TRAIN', 'VALID', 'TEST'),
+                       help='Train/valid/test ratios for auto-split when ID files are absent (must sum to 1.0)')
     
     # Model config (must match training)
     parser.add_argument('--model_type', type=str, default=None,
                        choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
                                 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
-                                'ConsensusScoring', 'EnsembleScoring'],
+                                'ConsensusScoring', 'EnsembleScoring',
+                                'Stacking', 'LearnedWeightEnsemble'],
                        help='Model type (auto-detected from model_path if not provided)')
     parser.add_argument('--hidden_dim', type=int, default=256,
                        help='Hidden dimension (must match training)')
@@ -320,7 +336,7 @@ def main():
                        help='Use only Expert 3 (flowdock) - must match training')
     parser.add_argument('--expert4_only', action='store_true',
                        help='Use only Expert 4 (DynamicBind) - must match training')
-    
+
     # Reproducibility
     parser.add_argument('--seed', type=int, default=42,
                        help='Random seed for reproducibility')
@@ -339,31 +355,24 @@ def main():
     # Set seed for reproducibility
     set_seed(args.seed)
     
-    # Load test set PDB IDs from test.csv file
-    test_pdb_ids = None
-    test_file = 'data/test.csv'
-    if os.path.isfile(test_file):
-        # Read from CSV file (expecting 'name' column with PDB IDs)
-        test_df = pd.read_csv(test_file)
-        if 'name' in test_df.columns:
-            test_pdb_ids = test_df['name'].astype(str).tolist()
-        else:
-            # Fallback: use first column
-            test_pdb_ids = test_df.iloc[:, 0].astype(str).tolist()
-        print(f"Loaded {len(test_pdb_ids)} test PDB IDs from {test_file}")
-    else:
-        raise FileNotFoundError(f"Test file not found at {test_file}. Please provide data/test.csv")
-    
+    # Resolve splits the same way training does (fixed ID files if present, else a
+    # deterministic auto-split reproduced from csv + ratios + seed).
+    train_pdb_ids, valid_pdb_ids, test_pdb_ids = resolve_split_ids(
+        args.csv_path,
+        train_ids_path=args.train_ids, valid_ids_path=args.valid_ids,
+        test_ids_path=args.test_ids, split_ratios=args.split_ratios, seed=args.seed)
+    split_sizes = {'train': len(train_pdb_ids), 'valid': len(valid_pdb_ids), 'test': len(test_pdb_ids)}
+
     print("="*70)
-    print("MoNIG Inference - Expert Analysis")
+    print("RELIABLE-BA Inference - Expert Analysis")
     print("="*70)
-    print(f"Random seed: 42")
+    print(f"Random seed: {args.seed}")
     print(f"Model: {args.model_path}")
     print(f"Input CSV: {args.csv_path}")
     print(f"Split: {args.split}")
     print(f"Output: {args.output_path}")
     print(f"Device: {args.device}")
-    print(f"Test set: {len(test_pdb_ids)} complexes")
+    print(f"{args.split.capitalize()} set: {split_sizes[args.split]} complexes")
     print("="*70)
     # Load normalization stats
     if args.norm_stats_path is not None:
@@ -381,7 +390,7 @@ def main():
     print(f"\nLoading {args.split} dataset...")
     dataset = DrugDiscoveryDatasetEmb(
         args.csv_path, split=args.split, normalization_stats=norm_stats,
-        test_pdb_ids=test_pdb_ids)
+        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
     
     # Get dimensions
@@ -389,7 +398,12 @@ def main():
     print(f"Embeddings: {embedding_dim}, Experts (available): {num_experts_available}")
     
     # Determine which experts to use (must match training)
-    expert_flags = [args.expert1_only, args.expert2_only, args.expert3_only, args.expert4_only]
+    expert_flags = [
+        args.expert1_only,
+        args.expert2_only,
+        args.expert3_only,
+        args.expert4_only,
+    ]
     expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
     
     if sum(expert_flags) == 0:
@@ -425,6 +439,10 @@ def main():
             args.model_type = 'MoNIG_ScoresOnlyReliability'
         elif 'MoNIG_FixedReliability' in model_name:
             args.model_type = 'MoNIG_FixedReliability'
+        elif 'LearnedWeightEnsemble' in model_name:
+            args.model_type = 'LearnedWeightEnsemble'
+        elif 'Stacking' in model_name:
+            args.model_type = 'Stacking'
         elif 'SoftmaxMoE' in model_name:
             args.model_type = 'SoftmaxMoE'
         elif 'DeepEnsembleMVE' in model_name:
@@ -501,6 +519,10 @@ def main():
     elif args.model_type == 'EnsembleScoring':
         # EnsembleScoring is a heuristic with NO learnable parameters
         model = DrugDiscoveryEnsembleScoring(hyp_params)
+    elif args.model_type == 'Stacking':
+        model = DrugDiscoveryStacking(hyp_params)
+    elif args.model_type == 'LearnedWeightEnsemble':
+        model = DrugDiscoveryLearnedWeightEnsemble(hyp_params)
     else:
         raise ValueError(f"Unknown model type: {args.model_type}")
     
@@ -622,10 +644,9 @@ def main():
             print(f"  Std uncertainty: {df_results[unc_col].std():.4f}")
     
     print("="*70)
-    print(f"✓ Inference complete! Results saved to: {args.output_path}")
+    print(f"Inference complete! Results saved to: {args.output_path}")
     print("="*70)
 
 
 if __name__ == '__main__':
     main()
-

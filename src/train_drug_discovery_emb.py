@@ -13,7 +13,7 @@ import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
 
-from src.drug_dataset_emb import DrugDiscoveryDatasetEmb
+from src.drug_dataset_emb import DrugDiscoveryDatasetEmb, resolve_split_ids
 from src.drug_models_emb import (
     DrugDiscoveryMoNIGEmb, DrugDiscoveryNIGEmb, DrugDiscoveryGaussianEmb,
     DrugDiscoveryBaselineEmb, DrugDiscoveryDeepEnsemble, DrugDiscoveryMCDropout,
@@ -23,7 +23,8 @@ from src.drug_models_emb import (
     DrugDiscoveryConsensusScoring, DrugDiscoveryEnsembleScoring,
     DrugDiscoverySoftmaxMoE,
     DrugDiscoveryDeepEnsembleMVE,
-    DrugDiscoverySVGP, DrugDiscoverySWAG
+    DrugDiscoverySVGP, DrugDiscoverySWAG,
+    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble
 )
 from src.utils import moe_nig, criterion_nig as criterion_nig_original
 
@@ -69,99 +70,6 @@ def nig_uncertainty(v, alpha, beta):
     aleatoric = beta / (alpha - 1)
     epistemic = beta / (v * (alpha - 1))
     return epistemic, aleatoric
-
-
-def compute_conformal_quantile(model, loader, device, model_type, expert_indices=None, coverage=0.95):
-    """
-    Compute conformal prediction quantile from calibration set.
-    
-    Uses normalized residuals: |y - y_pred| / uncertainty for adaptive intervals,
-    or absolute residuals |y - y_pred| for fixed-width intervals.
-    
-    Args:
-        model: Trained model
-        loader: DataLoader for calibration set (typically validation set)
-        device: Device to run on
-        model_type: Model type ('MoNIG', 'NIG', 'Gaussian', etc.)
-        expert_indices: Optional expert indices for ablation
-        coverage: Target coverage probability (default: 0.95)
-    
-    Returns:
-        quantile: Quantile value for conformal intervals
-    """
-    model.eval()
-    residuals = []
-    eps = 1e-8
-    
-    with torch.no_grad():
-        for inputs, labels, _ in loader:
-            expert_scores, embeddings = inputs
-            if expert_indices is not None and len(expert_indices) < expert_scores.shape[1]:
-                expert_scores = expert_scores[:, expert_indices]
-            expert_scores = expert_scores.to(device)
-            embeddings = embeddings.to(device)
-            labels = labels.to(device).unsqueeze(1)
-            
-            if model_type == 'MoNIG' or model_type.startswith('MoNIG_'):
-                nigs = model(expert_scores, embeddings)
-                if model_type == 'MoNIG_UniformWeightAggregation':
-                    mu, v, alpha, beta = nigs[0]
-                else:
-                    mu, v, alpha, beta = aggregate_nigs(nigs)
-                epistemic, aleatoric = nig_uncertainty(v, alpha, beta)
-                total_std = torch.sqrt(torch.clamp(epistemic + aleatoric, min=eps))
-            elif model_type == 'NIG':
-                mu, v, alpha, beta = model(expert_scores, embeddings)
-                epistemic, aleatoric = nig_uncertainty(v, alpha, beta)
-                total_std = torch.sqrt(torch.clamp(epistemic + aleatoric, min=eps))
-            elif model_type in ['Gaussian', 'DeepEnsemble', 'MCDropout', 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG']:
-                mu, std = model(expert_scores, embeddings)
-                total_std = std
-            else:  # Baseline
-                mu = model(expert_scores, embeddings)
-                total_std = torch.ones_like(mu) * eps  # Use fixed-width intervals
-            
-            # Compute normalized residuals
-            abs_residual = torch.abs(labels - mu)
-            normalized_residual = abs_residual / (total_std + eps)
-            residuals.extend(normalized_residual.cpu().numpy().flatten())
-    
-    if len(residuals) == 0:
-        return 0.0
-    
-    residuals = np.array(residuals)
-    # Compute quantile: (n+1) * (1 - alpha) / n for finite-sample correction
-    n = len(residuals)
-    quantile_idx = int(np.ceil((n + 1) * (1 - (1 - coverage) / 2))) - 1
-    quantile_idx = min(quantile_idx, n - 1)
-    quantile = np.sort(residuals)[quantile_idx]
-    
-    return float(quantile)
-
-
-def get_conformal_intervals(y_pred, y_std, quantile):
-    """
-    Compute conformal prediction intervals.
-    
-    Args:
-        y_pred: Predictions [n_samples] or [n_samples, 1]
-        y_std: Standard deviations [n_samples] or [n_samples, 1]
-        quantile: Conformal quantile from calibration set
-    
-    Returns:
-        lower: Lower bounds [n_samples]
-        upper: Upper bounds [n_samples]
-    """
-    y_pred = np.asarray(y_pred).flatten()
-    y_std = np.asarray(y_std).flatten()
-    eps = 1e-8
-    
-    # Conformal interval: [y_pred - quantile * y_std, y_pred + quantile * y_std]
-    width = quantile * (y_std + eps)
-    lower = y_pred - width
-    upper = y_pred + width
-    
-    return lower, upper
 
 
 def criterion_gaussian(mu, sigma, y):
@@ -227,8 +135,8 @@ def train_epoch(model, loader, optimizer, device, model_type, risk_weight, exper
     for batch_idx, (inputs, labels, _) in enumerate(loader):
         expert_scores, embeddings = inputs
         
-        # Select specific experts if specified
-        if expert_indices is not None and len(expert_indices) < 2:
+        # Select specific experts if specified (keep shape aligned with model)
+        if expert_indices is not None and len(expert_indices) > 0 and len(expert_indices) < expert_scores.shape[1]:
             expert_scores = expert_scores[:, expert_indices]
         
         # Move to device
@@ -328,10 +236,9 @@ def train_epoch(model, loader, optimizer, device, model_type, risk_weight, exper
             mu, sigma = model.train_forward(expert_scores, embeddings)
             loss = criterion_gaussian(mu, sigma, labels)
             
-        elif model_type == 'SoftmaxMoE':
-            # Softmax MoE: mean and std prediction
+        elif model_type in ['SoftmaxMoE', 'Stacking', 'LearnedWeightEnsemble']:
+            # Models returning (mean, std): Gaussian NLL loss
             mu, std = model(expert_scores, embeddings)
-            # Use Gaussian NLL loss
             variance = std ** 2
             loss = criterion_gaussian(mu, variance, labels)
             
@@ -378,8 +285,8 @@ def evaluate(model, loader, device, model_type, expert_indices=None):
         for inputs, labels, _ in loader:
             expert_scores, embeddings = inputs
             
-            # Select specific experts if specified
-            if expert_indices is not None and len(expert_indices) < 2:
+            # Select specific experts if specified (keep shape aligned with model)
+            if expert_indices is not None and len(expert_indices) > 0 and len(expert_indices) < expert_scores.shape[1]:
                 expert_scores = expert_scores[:, expert_indices]
             
             expert_scores = expert_scores.to(device)
@@ -414,7 +321,8 @@ def evaluate(model, loader, device, model_type, expert_indices=None):
                 mu, std = model(expert_scores, embeddings)
                 all_variance.extend((std ** 2).cpu().numpy().flatten())
                 
-            elif model_type in ['SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG', 'ConsensusScoring', 'EnsembleScoring']:
+            elif model_type in ['SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG', 'ConsensusScoring', 'EnsembleScoring',
+                                'Stacking', 'LearnedWeightEnsemble']:
                 mu, std = model(expert_scores, embeddings)
                 all_variance.extend((std ** 2).cpu().numpy().flatten())
                 
@@ -449,7 +357,8 @@ def evaluate(model, loader, device, model_type, expert_indices=None):
     if model_type in ['MoNIG', 'NIG'] or model_type.startswith('MoNIG_'):
         metrics['mean_epistemic'] = np.mean(all_epistemic)
         metrics['mean_aleatoric'] = np.mean(all_aleatoric)
-    elif model_type in ['Gaussian', 'DeepEnsemble', 'MCDropout', 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG']:
+    elif model_type in ['Gaussian', 'DeepEnsemble', 'MCDropout', 'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
+                         'Stacking', 'LearnedWeightEnsemble']:
         metrics['mean_variance'] = np.mean(all_variance)
         metrics['mean_std'] = np.sqrt(metrics['mean_variance'])
     
@@ -457,7 +366,7 @@ def evaluate(model, loader, device, model_type, expert_indices=None):
     
 
 def main():
-    parser = argparse.ArgumentParser(description='Drug Discovery with MoNIG (Embeddings)')
+    parser = argparse.ArgumentParser(description='RELIABLE-BA (Embeddings, MoNIG-based)')
     
     # Data
     parser.add_argument('--csv_path', type=str, 
@@ -465,7 +374,19 @@ def main():
                        help='Path to CSV file')
     parser.add_argument('--batch_size', type=int, default=64,
                        help='Batch size')
-    
+
+    # Data splits (ID-list files). If all three exist, they define a fixed split.
+    # Otherwise an automatic deterministic split by ComplexID is used (--split_ratios + --seed).
+    parser.add_argument('--train_ids', type=str, default='data/train_pdbs.csv',
+                       help='Path to train complex-ID list (default: data/train_pdbs.csv)')
+    parser.add_argument('--valid_ids', type=str, default='data/validation_pdbs.csv',
+                       help='Path to validation complex-ID list (default: data/validation_pdbs.csv)')
+    parser.add_argument('--test_ids', type=str, default='data/test_pdbs.csv',
+                       help='Path to test complex-ID list (default: data/test_pdbs.csv)')
+    parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
+                       metavar=('TRAIN', 'VALID', 'TEST'),
+                       help='Train/valid/test ratios for auto-split when ID files are absent (must sum to 1.0)')
+
     # Model
     parser.add_argument('--model_type', type=str, default='MoNIG',
                        choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
@@ -473,7 +394,8 @@ def main():
                                 'MoNIG_NoContextReliability', 'MoNIG_UniformWeightAggregation',
                                 'MoNIG_ScoresOnlyReliability',
                                 'ConsensusScoring', 'EnsembleScoring',
-                                'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG'],
+                                'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
+                                'Stacking', 'LearnedWeightEnsemble'],
                        help='Model type (including ablation variants and UQ baselines)')
     parser.add_argument('--hidden_dim', type=int, default=256,
                        help='Hidden dimension')
@@ -505,7 +427,7 @@ def main():
                        help='Use only Expert 3 (flowdock) (default: False)')
     parser.add_argument('--expert4_only', action='store_true',
                        help='Use only Expert 4 (DynamicBind) (default: False)')
-    
+
     # Training
     parser.add_argument('--epochs', type=int, default=150,
                        help='Number of epochs')
@@ -528,10 +450,15 @@ def main():
         args.device = 'cpu'
     
     # Validate expert selection
-    expert_flags = [args.expert1_only, args.expert2_only, getattr(args, 'expert3_only', False), getattr(args, 'expert4_only', False)]
+    expert_flags = [
+        args.expert1_only,
+        args.expert2_only,
+        getattr(args, 'expert3_only', False),
+        getattr(args, 'expert4_only', False),
+    ]
     expert_mode = sum(expert_flags)
     expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
-    
+
     if expert_mode == 0:
         # Use all experts (default)
         args.expert1_only = args.expert2_only = True
@@ -551,36 +478,15 @@ def main():
     # Set seed
     set_seed(args.seed)
     
-    # Helper function to load PDB IDs from CSV file
-    def load_pdb_ids(file_path, name=None):
-        """Load PDB IDs from a CSV file (no header, one ID per line or with 'name' column)"""
-        if not os.path.isfile(file_path):
-            return None
-        df = pd.read_csv(file_path, header=None)
-        # Handle both single column (no header) and 'name' column formats
-        if len(df.columns) == 1:
-            pdb_ids = df.iloc[:, 0].astype(str).tolist()
-        else:
-            # Try to find 'name' column
-            df_with_header = pd.read_csv(file_path)
-            if 'name' in df_with_header.columns:
-                pdb_ids = df_with_header['name'].astype(str).tolist()
-            else:
-                pdb_ids = df_with_header.iloc[:, 0].astype(str).tolist()
-        if name:
-            print(f"Loaded {len(pdb_ids)} {name} PDB IDs from {file_path}")
-        return pdb_ids
-    
-    # Load PDB IDs for explicit splits
-    train_pdb_ids = load_pdb_ids('data/train_pdbs.csv', 'train')
-    valid_pdb_ids = load_pdb_ids('data/validation_pdbs.csv', 'validation')
-    test_pdb_ids = load_pdb_ids('data/test_pdbs.csv', 'test')
-    
-    if train_pdb_ids is None or valid_pdb_ids is None or test_pdb_ids is None:
-        raise FileNotFoundError("Missing split files. Need: data/train_pdbs.csv, data/validation_pdbs.csv, data/test_pdbs.csv")
-    
+    # Resolve splits: use the three ID-list files if all exist, otherwise fall back
+    # to a deterministic auto-split by ComplexID (driven by --split_ratios and --seed).
+    train_pdb_ids, valid_pdb_ids, test_pdb_ids = resolve_split_ids(
+        args.csv_path,
+        train_ids_path=args.train_ids, valid_ids_path=args.valid_ids,
+        test_ids_path=args.test_ids, split_ratios=args.split_ratios, seed=args.seed)
+
     print("="*50)
-    print("Drug Discovery with MoNIG (Embeddings)")
+    print("RELIABLE-BA (Embeddings, MoNIG-based)")
     print("="*50)
     print(f"Model: {args.model_type}")
     print(f"Expert Config: {expert_config}")
@@ -615,24 +521,32 @@ def main():
     embedding_dim, num_experts = train_dataset.get_dim()
     
     # Adjust number of experts based on selection
-    expert_flags = [args.expert1_only, args.expert2_only, getattr(args, 'expert3_only', False), getattr(args, 'expert4_only', False)]
+    expert_flags = [
+        args.expert1_only,
+        args.expert2_only,
+        getattr(args, 'expert3_only', False),
+        getattr(args, 'expert4_only', False),
+    ]
     selected_experts = [i for i, flag in enumerate(expert_flags) if flag]
+    # Clamp selection to available experts to avoid mismatch when using 4-engine CSVs
+    if any(i >= num_experts for i in selected_experts):
+        print(f"  Warning: Requested expert indices {selected_experts} but only {num_experts} available; truncating.")
+        selected_experts = [i for i in selected_experts if i < num_experts]
     
+    expert_names_all = ['GNINA', 'BIND', 'flowdock', 'DynamicBind'][:num_experts]
     if len(selected_experts) == 0:
-        # Default: use all experts
-        actual_num_experts = num_experts
+        # Default: use all available experts
         expert_indices = list(range(num_experts))
-        print(f"\nUsing all {num_experts} experts")
-    elif len(selected_experts) == 1:
-        actual_num_experts = 1
-        expert_indices = selected_experts
-        expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
-        print(f"\nUsing Expert {selected_experts[0] + 1} ({expert_names[selected_experts[0]]}) only")
     else:
-        actual_num_experts = len(selected_experts)
         expert_indices = selected_experts
-        expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
-        selected_names = [expert_names[i] for i in selected_experts]
+    actual_num_experts = len(expert_indices)
+    
+    if len(expert_indices) == num_experts:
+        print(f"\nUsing all {num_experts} experts")
+    elif len(expert_indices) == 1:
+        print(f"\nUsing Expert {expert_indices[0] + 1} ({expert_names_all[expert_indices[0]]}) only")
+    else:
+        selected_names = [expert_names_all[i] for i in expert_indices]
         print(f"\nUsing experts: {', '.join(selected_names)}")
     
     print(f"\nData dimensions:")
@@ -692,6 +606,10 @@ def main():
         hyp_params.no_cov_mat = True  # Use diagonal covariance for efficiency
         hyp_params.num_swag_samples = args.num_swag_samples if hasattr(args, 'num_swag_samples') else 30
         model = DrugDiscoverySWAG(hyp_params)
+    elif args.model_type == 'Stacking':
+        model = DrugDiscoveryStacking(hyp_params)
+    elif args.model_type == 'LearnedWeightEnsemble':
+        model = DrugDiscoveryLearnedWeightEnsemble(hyp_params)
     else:
         model = DrugDiscoveryBaselineEmb(hyp_params)
     
@@ -766,7 +684,7 @@ def main():
                 sched.step(val_metrics['mae'])
                 new_lr = opt.param_groups[0]['lr']
                 if new_lr < old_lr and not lr_reduced:
-                    print(f"  → Learning rate reduced for all ensemble members: {old_lr:.6f} -> {new_lr:.6f}")
+                    print(f"  -> Learning rate reduced for all ensemble members: {old_lr:.6f} -> {new_lr:.6f}")
                     lr_reduced = True
         else:
             # Single scheduler
@@ -774,7 +692,7 @@ def main():
             scheduler.step(val_metrics['mae'])
             new_lr = optimizer.param_groups[0]['lr']
             if new_lr < old_lr:
-                print(f"  → Learning rate reduced: {old_lr:.6f} -> {new_lr:.6f}")
+                print(f"  -> Learning rate reduced: {old_lr:.6f} -> {new_lr:.6f}")
         
         # SWAG collection (after swag_start epoch)
         if args.model_type == 'SWAG' and epoch >= args.swag_start and epoch % args.swag_freq == 0:
@@ -800,7 +718,7 @@ def main():
 
             # Collect model snapshot (uses internal base model)
             model.collect_model()
-            print(f"  → Collected SWAG model snapshot (n={model.swag.n_models.item()})")
+            print(f"  -> Collected SWAG model snapshot (n={model.swag.n_models.item()})")
         
         # Print progress
         if epoch % 5 == 0 or epoch == 1:
@@ -823,7 +741,7 @@ def main():
                 torch.save(model.state_dict(), model_path)
             else:
                 torch.save(model.state_dict(), model_path)
-            print(f"  → New best model saved to {model_path} (MAE: {best_val_mae:.4f})")
+            print(f"  -> New best model saved to {model_path} (MAE: {best_val_mae:.4f})")
             patience_counter = 0
         else:
             patience_counter += 1
@@ -864,4 +782,3 @@ def main():
 
 if __name__ == '__main__':
     main()
-

@@ -1,4 +1,4 @@
 """
-Drug Discovery MoNIG Package
+RELIABLE-BA Package (MoNIG-based binding-affinity estimation)
 """
 

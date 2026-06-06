@@ -34,18 +34,7 @@ def analyze_uncertainty(csv_path):
     Comprehensive uncertainty analysis using uncertainty_toolbox
     """
     df = pd.read_csv(csv_path)
-    
-    # Check if conformal prediction intervals exist
-    has_conformal = 'Conformal_Lower' in df.columns and 'Conformal_Upper' in df.columns
-    
-    # Convert conformal columns to numeric if they exist (they might be stored as strings with brackets)
-    if has_conformal:
-        # Handle string format like '[2.3908916]' by stripping brackets
-        df['Conformal_Lower'] = df['Conformal_Lower'].astype(str).str.strip('[]').astype(float)
-        df['Conformal_Upper'] = df['Conformal_Upper'].astype(str).str.strip('[]').astype(float)
-        if 'Conformal_Width' in df.columns:
-            df['Conformal_Width'] = df['Conformal_Width'].astype(str).str.strip('[]').astype(float)
-    
+
     # Calculate prediction errors
     df['MoNIG_Error'] = np.abs(df['MoNIG_Prediction'] - df['True_Affinity'])
     
@@ -71,7 +60,7 @@ def analyze_uncertainty(csv_path):
     print("="*80)
     
     # ===== 1. Uncertainty Toolbox Metrics - MoNIG =====
-    print("\n📊 UNCERTAINTY_TOOLBOX METRICS - MoNIG")
+    print("\nUNCERTAINTY_TOOLBOX METRICS - MoNIG")
     print("-" * 80)
     
     y_pred = df['MoNIG_Prediction'].values
@@ -87,20 +76,20 @@ def analyze_uncertainty(csv_path):
     sharpness_metrics = metrics.get('sharpness', {})
     scoring_metrics = metrics.get('scoring_rule', {})
     
-    print("\n🎯 Prediction Quality:")
+    print("\nPrediction Quality:")
     print(f"  MAE:  {accuracy_metrics.get('mae', accuracy_metrics.get('ma', 'N/A'))}")
     print(f"  RMSE: {accuracy_metrics.get('rmse', 'N/A')}")
     print(f"  MDAE: {accuracy_metrics.get('mdae', 'N/A')} (Median Absolute Error)")
     
-    print("\n📐 Calibration Metrics:")
+    print("\nCalibration Metrics:")
     print(f"  Mean Absolute Calibration:  {calibration_metrics.get('ma_cal', 'N/A'):.4f}")
     print(f"  RMS Calibration Error:      {calibration_metrics.get('rms_cal', 'N/A'):.4f}")
     print(f"  Miscalibration Area:        {calibration_metrics.get('miscal_area', 'N/A'):.4f}")
     
-    print("\n🎲 Sharpness (how confident is the model?):")
+    print("\nSharpness (how confident is the model?):")
     print(f"  Mean Predicted Std: {sharpness_metrics.get('sharp', 'N/A'):.4f}")
     
-    print("\n📈 Scoring Rules (lower is better):")
+    print("\nScoring Rules (lower is better):")
     print(f"  Negative Log-Likelihood: {scoring_metrics.get('nll', 'N/A')}")
     print(f"  CRPS: {scoring_metrics.get('crps', 'N/A')}")
     print(f"  Check Score: {scoring_metrics.get('check', 'N/A')}")
@@ -110,62 +99,13 @@ def analyze_uncertainty(csv_path):
     ece = compute_interval_ece(y_pred, y_std, y_true)
     picp_90 = compute_picp(y_pred, y_std, y_true, coverage=0.90)
     picp_95 = compute_picp(y_pred, y_std, y_true, coverage=0.95)
-    print("\n📊 Additional Calibration Diagnostics:")
+    print("\nAdditional Calibration Diagnostics:")
     print(f"  Expected Calibration Error (ECE): {ece:.4f}")
     print(f"  PICP@90%: {picp_90:.4f} (target 0.9000)")
     print(f"  PICP@95%: {picp_95:.4f} (target 0.9500)")
-    
-    # ===== Conformal Prediction Analysis =====
-    if has_conformal:
-        print("\n\n🎯 CONFORMAL PREDICTION ANALYSIS")
-        print("-" * 80)
-        
-        # Compute PICP for conformal intervals
-        conformal_inside = (df['True_Affinity'] >= df['Conformal_Lower']) & (df['True_Affinity'] <= df['Conformal_Upper'])
-        conformal_picp = conformal_inside.mean()
-        
-        # Get target coverage if available (from conformal quantile file or default)
-        # For now, assume 0.95 if not specified
-        target_coverage = 0.95  # Could be read from conformal.npz if needed
-        
-        print(f"\nConformal Prediction Intervals:")
-        print(f"  PICP: {conformal_picp:.4f} (target: {target_coverage:.4f})")
-        print(f"  Coverage Error: {abs(conformal_picp - target_coverage):.4f}")
-        
-        if conformal_picp >= target_coverage - 0.05:  # Within 5% of target
-            print(f"  ✅ Good calibration (within acceptable range)")
-        else:
-            print(f"  ⚠️  Under-coverage (intervals too narrow)")
-        
-        # Compare conformal vs standard intervals
-        standard_inside_95 = (df['True_Affinity'] >= (df['MoNIG_Prediction'] - 1.96 * df['MoNIG_Std'])) & \
-                             (df['True_Affinity'] <= (df['MoNIG_Prediction'] + 1.96 * df['MoNIG_Std']))
-        standard_picp_95 = standard_inside_95.mean()
-        
-        print(f"\nComparison with Standard 95% Intervals (z=1.96):")
-        print(f"  Standard PICP: {standard_picp_95:.4f}")
-        print(f"  Conformal PICP: {conformal_picp:.4f}")
-        print(f"  Difference: {conformal_picp - standard_picp_95:+.4f}")
-        
-        # Average interval widths
-        conformal_width = df['Conformal_Width'].mean()
-        standard_width_95 = (2 * 1.96 * df['MoNIG_Std']).mean()
-        
-        print(f"\nAverage Interval Widths:")
-        print(f"  Standard (95%): {standard_width_95:.4f}")
-        print(f"  Conformal:      {conformal_width:.4f}")
-        print(f"  Ratio:          {conformal_width / standard_width_95:.4f}")
-        
-        # Efficiency: narrower intervals with same coverage are better
-        if conformal_width < standard_width_95 and conformal_picp >= standard_picp_95:
-            print(f"  ✅ Conformal intervals are more efficient (narrower with same/better coverage)")
-        elif conformal_picp > standard_picp_95:
-            print(f"  ✅ Conformal intervals achieve better coverage")
-        else:
-            print(f"  ⚠️  Standard intervals may be more efficient")
-    
+
     # ===== 2. Expert Comparison with uncertainty_toolbox =====
-    print("\n\n👥 EXPERT-WISE CALIBRATION METRICS")
+    print("\n\nEXPERT-WISE CALIBRATION METRICS")
     print("-" * 80)
     
     expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
@@ -191,7 +131,7 @@ def analyze_uncertainty(csv_path):
         print(f"  NLL:             {exp_scoring.get('nll', 'N/A')}")
     
     # ===== 3. Epistemic vs Aleatoric Decomposition =====
-    print("\n\n🔬 EPISTEMIC vs ALEATORIC DECOMPOSITION")
+    print("\n\nEPISTEMIC vs ALEATORIC DECOMPOSITION")
     print("-" * 80)
     
     print(f"\n{'Metric':<30} {'Mean':<12} {'Median':<12} {'Std':<12}")
@@ -232,7 +172,7 @@ def analyze_uncertainty(csv_path):
     print(f"Aleatoric-dominant cases: {aleatoric_dominant} ({aleatoric_dominant/len(df)*100:.1f}%)")
     
     # ===== 4. High vs Low Uncertainty Predictions =====
-    print("\n\n📍 HIGH vs LOW UNCERTAINTY CASES")
+    print("\n\nHIGH vs LOW UNCERTAINTY CASES")
     print("-" * 80)
     
     # Split by uncertainty quartiles
@@ -255,23 +195,23 @@ def analyze_uncertainty(csv_path):
     print(f"  Avg Aleatoric:         {high_unc['MoNIG_Aleatoric'].mean():.4f}")
     
     error_increase = (high_unc['MoNIG_Error'].mean() / low_unc['MoNIG_Error'].mean() - 1) * 100
-    print(f"\n  ⚠️  Error increase from low→high uncertainty: {error_increase:+.1f}%")
+    print(f"\n  Error increase from low→high uncertainty: {error_increase:+.1f}%")
     
     # ===== 5. Most/Least Certain Predictions =====
-    print("\n\n🎯 MOST CERTAIN PREDICTIONS (Top 5)")
+    print("\n\nMOST CERTAIN PREDICTIONS (Top 5)")
     print("-" * 80)
     most_certain = df.nsmallest(5, 'MoNIG_Total_Uncertainty')
     print(most_certain[['ComplexID', 'True_Affinity', 'MoNIG_Prediction', 'MoNIG_Error',
                         'MoNIG_Epistemic', 'MoNIG_Aleatoric', 'MoNIG_Total_Uncertainty']].to_string(index=False))
     
-    print("\n\n⚠️  MOST UNCERTAIN PREDICTIONS (Top 5)")
+    print("\n\nMOST UNCERTAIN PREDICTIONS (Top 5)")
     print("-" * 80)
     most_uncertain = df.nlargest(5, 'MoNIG_Total_Uncertainty')
     print(most_uncertain[['ComplexID', 'True_Affinity', 'MoNIG_Prediction', 'MoNIG_Error',
                           'MoNIG_Epistemic', 'MoNIG_Aleatoric', 'MoNIG_Total_Uncertainty']].to_string(index=False))
     
     # ===== 6. Expert Confidence Analysis =====
-    print("\n\n👥 EXPERT CONFIDENCE ANALYSIS")
+    print("\n\nEXPERT CONFIDENCE ANALYSIS")
     print("-" * 80)
     
     # When experts agree vs disagree (use existing column if available, otherwise compute)
@@ -298,7 +238,7 @@ def analyze_uncertainty(csv_path):
     print(f"  Avg MoNIG Error:      {high_disagreement['MoNIG_Error'].mean():.4f}")
     
     # ===== 7. MoNIG Identifies When NOT to Trust Engines =====
-    print("\n\n🚨 MoNIG IDENTIFIES WHEN NOT TO TRUST ENGINES")
+    print("\n\nMoNIG IDENTIFIES WHEN NOT TO TRUST ENGINES")
     print("-" * 80)
     print("\nThis section demonstrates that MoNIG correctly identifies low confidence")
     print("when individual engines are wrong and have high epistemic uncertainty.")
@@ -321,7 +261,7 @@ def analyze_uncertainty(csv_path):
     # MoNIG high epistemic threshold
     monig_high_epistemic_thresh = df['MoNIG_Epistemic'].quantile(0.75)
     
-    print(f"\n📊 Thresholds:")
+    print(f"\nThresholds:")
     for j in range(num_experts):
         expert_num = j + 1
         expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
@@ -342,13 +282,13 @@ def analyze_uncertainty(csv_path):
         
         untrustworthy_cases[j] = untrustworthy
         
-        print(f"\n🔴 {expert_name} Untrustworthy Cases (Wrong + High Epistemic):")
+        print(f"\n{expert_name} Untrustworthy Cases (Wrong + High Epistemic):")
         print(f"   Found {len(untrustworthy)} cases")
         
         if len(untrustworthy) > 0:
             # Check if MoNIG also has high epistemic in these cases
             monig_also_uncertain = untrustworthy[untrustworthy['MoNIG_Epistemic'] > monig_high_epistemic_thresh]
-            print(f"   ✅ MoNIG also uncertain in {len(monig_also_uncertain)}/{len(untrustworthy)} cases ({len(monig_also_uncertain)/len(untrustworthy)*100:.1f}%)")
+            print(f"   MoNIG also uncertain in {len(monig_also_uncertain)}/{len(untrustworthy)} cases ({len(monig_also_uncertain)/len(untrustworthy)*100:.1f}%)")
             
             # Show top 5 clearest examples
             if len(untrustworthy) > 0:
@@ -365,10 +305,10 @@ def analyze_uncertainty(csv_path):
                                'MoNIG_Prediction', 'MoNIG_Epistemic']
                 print(untrustworthy_sorted[display_cols].to_string(index=False))
         else:
-            print(f"   ⚠️  No cases found matching criteria")
+            print(f"   No cases found matching criteria")
     
     # Summary: How often does MoNIG correctly identify untrustworthy experts?
-    print(f"\n\n📈 SUMMARY: MoNIG's Ability to Identify Untrustworthy Engines")
+    print(f"\n\nSUMMARY: MoNIG's Ability to Identify Untrustworthy Engines")
     print("-" * 80)
     
     all_untrustworthy = set()
@@ -385,13 +325,13 @@ def analyze_uncertainty(csv_path):
         print(f"Total cases where ANY expert is untrustworthy: {len(all_untrustworthy)}")
         print(f"MoNIG correctly uncertain (high epistemic) in: {len(monig_correctly_uncertain)} cases")
         print(f"Success rate: {len(monig_correctly_uncertain)/len(all_untrustworthy)*100:.1f}%")
-        print(f"\n✅ This demonstrates that MoNIG correctly identifies when NOT to trust engines!")
+        print(f"\nThis demonstrates that MoNIG correctly identifies when NOT to trust engines!")
         print(f"   When individual engines are wrong and uncertain, MoNIG also shows high epistemic uncertainty.")
     else:
-        print("⚠️  No untrustworthy cases found in this dataset.")
+        print("No untrustworthy cases found in this dataset.")
     
     # ===== 8. Practical Recommendations =====
-    print("\n\n💡 PRACTICAL RECOMMENDATIONS")
+    print("\n\nPRACTICAL RECOMMENDATIONS")
     print("-" * 80)
     
     # Define thresholds
@@ -414,21 +354,21 @@ def analyze_uncertainty(csv_path):
     print(f"    • Ensemble or repeated measurements may help")
     
     # Calibration quality assessment
-    print(f"\n🎯 Calibration Assessment:")
+    print(f"\nCalibration Assessment:")
     avg_cal = calibration_metrics.get('ma_cal', None)
     if avg_cal is not None:
         if avg_cal < 0.1:
-            print(f"  ✅ Excellent calibration (ma_cal={avg_cal:.4f})")
+            print(f"  Excellent calibration (ma_cal={avg_cal:.4f})")
         elif avg_cal < 0.3:
-            print(f"  ⚠️  Moderate calibration (ma_cal={avg_cal:.4f})")
+            print(f"  Moderate calibration (ma_cal={avg_cal:.4f})")
         else:
-            print(f"  ❌ Poor calibration (ma_cal={avg_cal:.4f}) - uncertainties need adjustment")
+            print(f"  Poor calibration (ma_cal={avg_cal:.4f}) - uncertainties need adjustment")
     else:
-        print(f"  ⚠️  Calibration metric not available")
+        print(f"  Calibration metric not available")
     
     print("\n" + "="*80)
     
-    return df, metrics, has_conformal
+    return df, metrics
 
 
 def plot_uncertainty_as_risk_estimator(df, output_dir, stem):
@@ -561,13 +501,13 @@ def plot_uncertainty_as_risk_estimator(df, output_dir, stem):
     
     # Risk estimation quality
     if corr_total > 0.5:
-        quality = "✅ Excellent"
+        quality = "Excellent"
     elif corr_total > 0.3:
-        quality = "⚠️  Moderate"
+        quality = "Moderate"
     elif corr_total > 0.1:
-        quality = "⚠️  Weak"
+        quality = "Weak"
     else:
-        quality = "❌ Poor"
+        quality = "Poor"
     
     metrics_text += f"Risk Estimation Quality: {quality}\n"
     metrics_text += f"  (Based on correlation: {corr_total:.3f})\n\n"
@@ -575,11 +515,11 @@ def plot_uncertainty_as_risk_estimator(df, output_dir, stem):
     # Coverage analysis
     if error_ratio is not None and not np.isnan(error_ratio):
         if error_ratio > 1.5:
-            metrics_text += "✅ High uncertainty cases have significantly higher error\n"
+            metrics_text += "High uncertainty cases have significantly higher error\n"
         elif error_ratio > 1.2:
-            metrics_text += "⚠️  Moderate difference between low/high uncertainty cases\n"
+            metrics_text += "Moderate difference between low/high uncertainty cases\n"
         else:
-            metrics_text += "❌ Uncertainty does not reliably predict error\n"
+            metrics_text += "Uncertainty does not reliably predict error\n"
     
     ax4.text(0.05, 0.95, metrics_text, transform=ax4.transAxes,
             fontsize=10, verticalalignment='top', family='monospace',
@@ -589,12 +529,12 @@ def plot_uncertainty_as_risk_estimator(df, output_dir, stem):
     risk_path = output_dir / f'{stem}_uncertainty_risk_estimator.png'
     plt.savefig(risk_path, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"  ✓ Saved: {risk_path}")
+    print(f"  Saved: {risk_path}")
     
     return corr_total, error_ratio
 
 
-def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
+def visualize_uncertainty(df, output_prefix='uncertainty'):
     """
     Create comprehensive uncertainty visualizations using uncertainty_toolbox
     """
@@ -618,34 +558,34 @@ def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
     output_dir.mkdir(parents=True, exist_ok=True)
     
     # ===== 1. Use uncertainty_toolbox's main plot =====
-    print("\n📊 Generating uncertainty_toolbox visualizations...")
+    print("\nGenerating uncertainty_toolbox visualizations...")
     
     try:
         _ = uct.viz.plot_calibration(y_pred, y_std, y_true)
         cal_path = output_dir / f'{stem}_uct_calibration.png'
         plt.savefig(cal_path, dpi=300, bbox_inches='tight')
-        print(f"  ✓ Saved: {cal_path}")
+        print(f"  Saved: {cal_path}")
         plt.close()
     except Exception as e:
-        print(f"  ⚠ Skipped calibration plot: {e}")
+        print(f"  Skipped calibration plot: {e}")
     
     try:
         _ = uct.viz.plot_intervals(y_pred, y_std, y_true, n_subset=min(200, len(y_pred)))
         intervals_path = output_dir / f'{stem}_uct_intervals.png'
         plt.savefig(intervals_path, dpi=300, bbox_inches='tight')
-        print(f"  ✓ Saved: {intervals_path}")
+        print(f"  Saved: {intervals_path}")
         plt.close()
     except Exception as e:
-        print(f"  ⚠ Skipped intervals plot: {e}")
+        print(f"  Skipped intervals plot: {e}")
     
     try:
         _ = uct.viz.plot_intervals_ordered(y_pred, y_std, y_true, n_subset=min(200, len(y_pred)))
         ordered_path = output_dir / f'{stem}_uct_intervals_ordered.png'
         plt.savefig(ordered_path, dpi=300, bbox_inches='tight')
-        print(f"  ✓ Saved: {ordered_path}")
+        print(f"  Saved: {ordered_path}")
         plt.close()
     except Exception as e:
-        print(f"  ⚠ Skipped ordered intervals plot: {e}")
+        print(f"  Skipped ordered intervals plot: {e}")
     
     try:
         x_vals = np.arange(len(y_true))
@@ -658,10 +598,10 @@ def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
         )
         conf_path = output_dir / f'{stem}_uct_confidence_band.png'
         plt.savefig(conf_path, dpi=300, bbox_inches='tight')
-        print(f"  ✓ Saved: {conf_path}")
+        print(f"  Saved: {conf_path}")
         plt.close()
     except Exception as e:
-        print(f"  ⚠ Skipped confidence band plot: {e}")
+        print(f"  Skipped confidence band plot: {e}")
     
     # ===== 2. Custom plots for epistemic/aleatoric and expert analysis =====
     fig = plt.figure(figsize=(20, 12))
@@ -817,7 +757,7 @@ def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
     plt.tight_layout()
     custom_path = output_dir / f'{stem}_custom_analysis.png'
     plt.savefig(custom_path, dpi=300, bbox_inches='tight')
-    print(f"\n  ✓ Saved: {custom_path}")
+    print(f"\n  Saved: {custom_path}")
     plt.close()
     
     # ===== 3. Focused expert diagnostics =====
@@ -863,11 +803,11 @@ def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
     plt.tight_layout()
     diag_path = output_dir / f'{stem}_expert_stats.png'
     plt.savefig(diag_path, dpi=300, bbox_inches='tight')
-    print(f"  ✓ Saved: {diag_path}")
+    print(f"  Saved: {diag_path}")
     plt.close(fig_diag)
     
     # ===== 4. Visualization: "When NOT to Trust Engines" =====
-    print("\n📊 Generating 'When NOT to Trust Engines' visualization...")
+    print("\nGenerating 'When NOT to Trust Engines' visualization...")
     
     fig, axes = plt.subplots(2, 2, figsize=(14, 12))
     fig.suptitle('MoNIG Identifies When NOT to Trust Engines', fontsize=16, fontweight='bold')
@@ -1026,114 +966,16 @@ def visualize_uncertainty(df, output_prefix='uncertainty', has_conformal=False):
     untrustworthy_path = output_dir / f'{stem}_untrustworthy_engines.png'
     plt.savefig(untrustworthy_path, dpi=300, bbox_inches='tight')
     plt.close()
-    print(f"  ✓ Saved: {untrustworthy_path}")
-    
-    # ===== 5. Conformal Prediction Visualization =====
-    if has_conformal:
-        print("\n📊 Generating conformal prediction visualizations...")
-        
-        fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-        fig.suptitle('Conformal Prediction Analysis', fontsize=16, fontweight='bold')
-        
-        # Plot 1: Conformal intervals coverage
-        ax1 = axes[0, 0]
-        n_subset = min(200, len(df))
-        subset_idx = np.random.choice(len(df), n_subset, replace=False)
-        subset_df = df.iloc[subset_idx].sort_values('MoNIG_Prediction')
-        
-        x_vals = np.arange(len(subset_df))
-        ax1.fill_between(x_vals, subset_df['Conformal_Lower'], subset_df['Conformal_Upper'],
-                        alpha=0.3, color='blue', label='Conformal Interval')
-        ax1.scatter(x_vals, subset_df['True_Affinity'], alpha=0.6, s=20, color='red', 
-                   marker='x', label='True Value')
-        ax1.plot(x_vals, subset_df['MoNIG_Prediction'], 'k-', alpha=0.5, linewidth=1, label='Prediction')
-        ax1.set_xlabel('Sample Index (sorted by prediction)')
-        ax1.set_ylabel('Affinity')
-        ax1.set_title('Conformal Prediction Intervals')
-        ax1.legend()
-        ax1.grid(alpha=0.3)
-        
-        # Plot 2: Coverage comparison
-        ax2 = axes[0, 1]
-        standard_lower_95 = df['MoNIG_Prediction'] - 1.96 * df['MoNIG_Std']
-        standard_upper_95 = df['MoNIG_Prediction'] + 1.96 * df['MoNIG_Std']
-        
-        standard_inside_95 = (df['True_Affinity'] >= standard_lower_95) & (df['True_Affinity'] <= standard_upper_95)
-        conformal_inside = (df['True_Affinity'] >= df['Conformal_Lower']) & (df['True_Affinity'] <= df['Conformal_Upper'])
-        
-        comparison_data = {
-            'Standard (95%)': [standard_inside_95.mean(), (2 * 1.96 * df['MoNIG_Std']).mean()],
-            'Conformal': [conformal_inside.mean(), df['Conformal_Width'].mean()]
-        }
-        
-        x_pos = np.arange(2)
-        width = 0.35
-        ax2_twin = ax2.twinx()
-        
-        bars1 = ax2.bar(x_pos - width/2, [comparison_data['Standard (95%)'][0], comparison_data['Conformal'][0]], 
-                        width, label='PICP', color=['skyblue', 'lightcoral'], alpha=0.7)
-        bars2 = ax2_twin.bar(x_pos + width/2, [comparison_data['Standard (95%)'][1], comparison_data['Conformal'][1]], 
-                             width, label='Avg Width', color=['darkblue', 'darkred'], alpha=0.7)
-        
-        ax2.set_ylabel('PICP (Coverage)', color='black')
-        ax2_twin.set_ylabel('Average Interval Width', color='black')
-        ax2.set_xticks(x_pos)
-        ax2.set_xticklabels(['Standard (95%)', 'Conformal'])
-        ax2.set_title('Coverage and Width Comparison')
-        ax2.axhline(y=0.95, color='green', linestyle='--', alpha=0.5, label='Target (95%)')
-        ax2.legend(loc='upper left')
-        ax2_twin.legend(loc='upper right')
-        ax2.grid(alpha=0.3, axis='y')
-        
-        # Plot 3: Interval width distribution
-        ax3 = axes[1, 0]
-        ax3.hist(df['Conformal_Width'], bins=50, alpha=0.7, color='blue', label='Conformal', density=True)
-        ax3.hist(2 * 1.96 * df['MoNIG_Std'], bins=50, alpha=0.7, color='orange', label='Standard (95%)', density=True)
-        ax3.set_xlabel('Interval Width')
-        ax3.set_ylabel('Density')
-        ax3.set_title('Interval Width Distribution')
-        ax3.legend()
-        ax3.grid(alpha=0.3, axis='y')
-        
-        # Plot 4: Coverage by uncertainty level
-        ax4 = axes[1, 1]
-        df['Uncertainty_Quantile'] = pd.qcut(df['MoNIG_Std'], q=4, labels=['Q1 (Low)', 'Q2', 'Q3', 'Q4 (High)'])
-        
-        conformal_by_quantile = df.groupby('Uncertainty_Quantile', observed=True).apply(
-            lambda g: ((g['True_Affinity'] >= g['Conformal_Lower']) & (g['True_Affinity'] <= g['Conformal_Upper'])).mean()
-        )
-        standard_by_quantile = df.groupby('Uncertainty_Quantile', observed=True).apply(
-            lambda g: ((g['True_Affinity'] >= (g['MoNIG_Prediction'] - 1.96 * g['MoNIG_Std'])) & 
-                      (g['True_Affinity'] <= (g['MoNIG_Prediction'] + 1.96 * g['MoNIG_Std']))).mean()
-        )
-        
-        x_pos_quant = np.arange(len(conformal_by_quantile))
-        ax4.plot(x_pos_quant, conformal_by_quantile.values, 'o-', label='Conformal', linewidth=2, markersize=8)
-        ax4.plot(x_pos_quant, standard_by_quantile.values, 's-', label='Standard (95%)', linewidth=2, markersize=8)
-        ax4.axhline(y=0.95, color='green', linestyle='--', alpha=0.5, label='Target (95%)')
-        ax4.set_xticks(x_pos_quant)
-        ax4.set_xticklabels(conformal_by_quantile.index)
-        ax4.set_ylabel('PICP (Coverage)')
-        ax4.set_xlabel('Uncertainty Quantile')
-        ax4.set_title('Coverage by Uncertainty Level')
-        ax4.legend()
-        ax4.grid(alpha=0.3)
-        ax4.set_ylim([0.7, 1.0])
-        
-        plt.tight_layout()
-        conformal_path = output_dir / f'{stem}_conformal_analysis.png'
-        plt.savefig(conformal_path, dpi=300, bbox_inches='tight')
-        plt.close()
-        print(f"  ✓ Saved: {conformal_path}")
-    
-    # ===== 6. Uncertainty as Risk Estimator =====
-    print("\n📊 Generating Uncertainty as Risk Estimator plot...")
+    print(f"  Saved: {untrustworthy_path}")
+
+    # ===== 5. Uncertainty as Risk Estimator =====
+    print("\nGenerating Uncertainty as Risk Estimator plot...")
     try:
         plot_uncertainty_as_risk_estimator(df, output_dir, stem)
     except Exception as e:
-        print(f"  ⚠ Skipped risk estimator plot: {e}")
+        print(f"  Skipped risk estimator plot: {e}")
     
-    print(f"\n✅ All visualizations saved under: {output_dir.resolve()}")
+    print(f"\nAll visualizations saved under: {output_dir.resolve()}")
 
 
 if __name__ == '__main__':
@@ -1148,17 +990,17 @@ if __name__ == '__main__':
     args = parser.parse_args()
     
     # Run analysis
-    df, metrics, has_conformal = analyze_uncertainty(args.csv)
-    
+    df, metrics = analyze_uncertainty(args.csv)
+
     # Create visualizations
-    visualize_uncertainty(df, args.output_prefix, has_conformal=has_conformal)
+    visualize_uncertainty(df, args.output_prefix)
     
     base = Path(args.output_prefix)
     stem = base.name
     base_dir = base.parent if str(base.parent) != '.' else Path('.')
     output_dir = base_dir / f"{stem}_figures"
     print("\n" + "="*80)
-    print("✅ Uncertainty analysis complete!")
+    print("Uncertainty analysis complete!")
     print("="*80)
     print("\nGenerated directories/files:")
     print(f"  • {output_dir} ->")
@@ -1170,7 +1012,5 @@ if __name__ == '__main__':
     print(f"      - {stem}_expert_stats.png")
     print(f"      - {stem}_untrustworthy_engines.png")
     print(f"      - {stem}_uncertainty_risk_estimator.png")
-    if has_conformal:
-        print(f"      - {stem}_conformal_analysis.png")
     print("="*80)
 

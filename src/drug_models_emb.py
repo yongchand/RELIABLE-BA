@@ -121,7 +121,7 @@ class DrugDiscoveryMoNIGEmb(nn.Module):
 
 
 # ============================================================================
-# Ablation Model Variants for CABE
+# Ablation Model Variants for RELIABLE-BA
 # ============================================================================
 
 class DrugDiscoveryMoNIG_NoReliabilityScaling(DrugDiscoveryMoNIGEmb):
@@ -754,90 +754,98 @@ class DrugDiscoveryMCDropout(nn.Module):
 
 class DrugDiscoverySoftmaxMoE(nn.Module):
     """
-    Softmax Mixture-of-Experts baseline: Learn attention weights using softmax
-    over experts and aggregate their predictions.
-    
-    This is simpler than MoNIG as it doesn't use evidential deep learning,
-    but still learns expert importance dynamically.
+    Softmax Mixture-of-Experts for binding affinity prediction.
+
+    Per Jacobs et al. (1991) "Adaptive Mixtures of Local Experts": each expert
+    sees the FULL input and the gating network also sees the full input. The
+    gating network produces input-dependent softmax weights, and each expert
+    is a trainable network that specializes on a region of the input space.
+
+    Architecture:
+      Each expert: MLP(scores + embeddings) → prediction  (sees full input)
+      Gating:      MLP(scores + embeddings) → softmax weights
+      Prediction:  μ = Σ g_i(x) · E_i(x)
+      Uncertainty: separate network on (embeddings + weights)
+
+    Reference: Jacobs, Jordan, Nowlan & Hinton, "Adaptive Mixtures of Local
+    Experts", Neural Computation 3(1), 1991.
     """
     def __init__(self, hyp_params):
         super(DrugDiscoverySoftmaxMoE, self).__init__()
-        
+
         self.num_experts = hyp_params.num_experts
         self.embedding_dim = hyp_params.embedding_dim
         self.hidden_dim = hyp_params.hidden_dim if hasattr(hyp_params, 'hidden_dim') else 256
         self.dropout = hyp_params.dropout if hasattr(hyp_params, 'dropout') else 0.2
-        
-        # Per-expert prediction heads (transform expert scores to refined predictions)
-        self.expert_heads = nn.ModuleList([
+        input_dim = self.num_experts + self.embedding_dim
+
+        # Expert networks: each sees FULL input (scores + embeddings)
+        self.expert_nets = nn.ModuleList([
             nn.Sequential(
-                nn.Linear(1, 64),
+                nn.Linear(input_dim, 128),
                 nn.ReLU(),
                 nn.Dropout(self.dropout),
-                nn.Linear(64, 32),
+                nn.Linear(128, 64),
                 nn.ReLU(),
-                nn.Linear(32, 1)
+                nn.Linear(64, 1),
             ) for _ in range(self.num_experts)
         ])
-        
-        # Attention network: Embeddings → attention weights
-        self.attention_net = nn.Sequential(
-            nn.Linear(self.embedding_dim, 256),
+
+        # Gating network: full input → softmax weights
+        self.gating_net = nn.Sequential(
+            nn.Linear(input_dim, 128),
             nn.ReLU(),
             nn.Dropout(self.dropout),
-            nn.Linear(256, 128),
+            nn.Linear(128, 64),
             nn.ReLU(),
             nn.Dropout(self.dropout),
-            nn.Linear(128, self.num_experts)  # Output attention logits
+            nn.Linear(64, self.num_experts),
         )
-        
-        # Uncertainty estimation network (predict heteroscedastic uncertainty)
+
+        # Uncertainty estimation network
         self.uncertainty_net = nn.Sequential(
-            nn.Linear(self.embedding_dim + self.num_experts, 256),
+            nn.Linear(input_dim + self.num_experts, 128),
             nn.ReLU(),
             nn.Dropout(self.dropout),
-            nn.Linear(256, 128),
+            nn.Linear(128, 64),
             nn.ReLU(),
             nn.Dropout(self.dropout),
-            nn.Linear(128, 1)
+            nn.Linear(64, 1),
         )
-    
+
     def forward(self, expert_scores, embeddings):
         """
         Forward pass
-        
+
         Args:
-            expert_scores: [batch, num_experts] - Expert predictions
-            embeddings: [batch, embedding_dim] - Protein/ligand embeddings
-        
+            expert_scores: [batch, num_experts]
+            embeddings: [batch, embedding_dim]
+
         Returns:
             mean: Weighted prediction [batch, 1]
             std: Predicted uncertainty [batch, 1]
         """
-        # Step 1: Compute attention weights using softmax
-        attention_logits = self.attention_net(embeddings)  # [batch, num_experts]
-        attention_weights = F.softmax(attention_logits, dim=1)  # [batch, num_experts]
-        
-        # Step 2: Refine expert predictions
-        refined_predictions = []
+        # Full input for experts and gating
+        x = torch.cat([expert_scores, embeddings], dim=1)  # [batch, K+D]
+
+        # Gating weights (input-dependent)
+        gate_logits = self.gating_net(x)
+        gate_weights = F.softmax(gate_logits, dim=1)  # [batch, num_experts]
+
+        # Expert predictions (each sees full input)
+        expert_preds = []
         for i in range(self.num_experts):
-            expert_i = expert_scores[:, i:i+1]  # [batch, 1]
-            refined = self.expert_heads[i](expert_i)  # [batch, 1]
-            refined_predictions.append(refined)
-        
-        # Stack predictions [batch, num_experts]
-        refined_predictions = torch.cat(refined_predictions, dim=1)
-        
-        # Step 3: Weighted aggregation
-        # mean = Σ w_j * pred_j
-        mean = torch.sum(attention_weights * refined_predictions, dim=1, keepdim=True)  # [batch, 1]
-        
-        # Step 4: Predict uncertainty
-        # Concatenate embeddings and attention weights as context
-        uncertainty_input = torch.cat([embeddings, attention_weights], dim=1)
-        log_std = self.uncertainty_net(uncertainty_input)
-        std = F.softplus(log_std)  # Ensure positive
-        
+            expert_preds.append(self.expert_nets[i](x))  # [batch, 1]
+        expert_preds = torch.cat(expert_preds, dim=1)  # [batch, num_experts]
+
+        # Weighted aggregation
+        mean = (gate_weights * expert_preds).sum(dim=1, keepdim=True)
+
+        # Uncertainty
+        unc_input = torch.cat([x, gate_weights], dim=1)
+        log_std = self.uncertainty_net(unc_input)
+        std = F.softplus(log_std) + 1e-6
+
         return mean, std
 
 
@@ -1474,3 +1482,125 @@ class DrugDiscoverySWAG(nn.Module):
             sigma_sq: predicted variance [batch, 1]
         """
         return self.base_model(expert_scores, embeddings)
+
+
+class DrugDiscoveryStacking(nn.Module):
+    """
+    Stacking (Meta-Learner) for binding affinity prediction.
+
+    Classical stacking (Wolpert 1992): the meta-learner sees ONLY base learner
+    outputs (expert scores), not the original features (embeddings). This tests
+    whether a learned combination of docking scores alone can match models that
+    also use molecular embeddings.
+
+    Architecture:
+      Input: Expert scores [s_1, ..., s_K] only (embeddings ignored)
+      Meta-learner: MLP(K→64→32→16) → (μ, σ)
+
+    This is intentionally simpler than Gaussian/Baseline (which use embeddings)
+    to test the value of molecular context vs pure score combination.
+
+    Reference: Wolpert, "Stacked Generalization", Neural Networks 5(2), 1992.
+    """
+    def __init__(self, hyp_params):
+        super(DrugDiscoveryStacking, self).__init__()
+
+        self.expert_dim = hyp_params.num_experts
+        self.embedding_dim = hyp_params.embedding_dim
+        self.dropout = hyp_params.dropout if hasattr(hyp_params, 'dropout') else 0.2
+
+        # Meta-learner: expert scores only → prediction + uncertainty
+        self.encoder = nn.Sequential(
+            nn.Linear(self.expert_dim, 64),
+            nn.ReLU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(64, 32),
+            nn.ReLU(),
+            nn.Dropout(self.dropout),
+            nn.Linear(32, 16),
+            nn.ReLU(),
+        )
+
+        # Output heads
+        self.mu_head = nn.Linear(16, 1)
+        self.sigma_head = nn.Linear(16, 1)
+
+    def forward(self, expert_scores, embeddings):
+        """
+        Forward pass. Embeddings are accepted for interface compatibility
+        but NOT used — meta-learner sees only expert scores.
+
+        Args:
+            expert_scores: [batch, num_experts] - Base-level docking predictions
+            embeddings: [batch, embedding_dim] - Ignored
+
+        Returns:
+            mu: predicted mean [batch, 1]
+            std: predicted std [batch, 1]
+        """
+        hidden = self.encoder(expert_scores)
+
+        mu = self.mu_head(hidden)
+        log_sigma = self.sigma_head(hidden)
+        std = F.softplus(log_sigma) + 1e-6
+
+        return mu, std
+
+
+class DrugDiscoveryLearnedWeightEnsemble(nn.Module):
+    """
+    Learned Weight Ensemble for binding affinity prediction.
+
+    Learns FIXED scalar weights for combining raw expert scores. No per-expert
+    transformations, no input-dependent gating. This is linear stacking
+    (Breiman 1996) / learned weighted average — the simplest principled way
+    to combine base learner outputs.
+
+    Architecture:
+      Prediction: μ = Σ_j w_j · s_j   (w_j are fixed learned parameters)
+      Uncertainty: σ² = Σ_j w_j · (s_j - μ)² + learned_noise
+
+    This differs from MoE (Jacobs et al. 1991) by using FIXED weights
+    (not input-dependent) and RAW scores (no expert transformations).
+
+    Reference: Breiman, "Stacked Regressions", Machine Learning 24(1), 1996.
+    """
+    def __init__(self, hyp_params):
+        super(DrugDiscoveryLearnedWeightEnsemble, self).__init__()
+
+        self.num_experts = hyp_params.num_experts
+        self.embedding_dim = hyp_params.embedding_dim
+
+        # Fixed weight logits — softmax applied in forward to ensure w_j > 0, Σw_j = 1
+        # Initialized to uniform (all zeros → softmax gives 1/K each)
+        self.weight_logits = nn.Parameter(torch.zeros(self.num_experts))
+
+        # Learned noise floor for uncertainty
+        self.log_noise = nn.Parameter(torch.tensor(0.0))
+
+    def forward(self, expert_scores, embeddings):
+        """
+        Forward pass. Embeddings accepted for interface compatibility but
+        NOT used — weights are fixed, not input-dependent.
+
+        Args:
+            expert_scores: [batch, num_experts]
+            embeddings: [batch, embedding_dim] - Ignored
+
+        Returns:
+            mean: weighted prediction [batch, 1]
+            std: uncertainty from weighted disagreement + noise [batch, 1]
+        """
+        # Fixed weights (same for all samples)
+        weights = F.softmax(self.weight_logits, dim=0)  # [num_experts]
+
+        # Weighted prediction using RAW scores (no calibration)
+        mean = (expert_scores * weights).sum(dim=1, keepdim=True)  # [batch, 1]
+
+        # Uncertainty: weighted disagreement + learned noise
+        squared_diff = (expert_scores - mean) ** 2  # [batch, num_experts]
+        weighted_var = (squared_diff * weights).sum(dim=1, keepdim=True)  # [batch, 1]
+        noise = F.softplus(self.log_noise) + 1e-6
+        std = torch.sqrt(weighted_var + noise)
+
+        return mean, std

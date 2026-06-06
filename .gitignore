@@ -78,6 +78,11 @@ test_*.csv
 *.pdf
 *.svg
 
+# Keep repository assets (logo, etc.) despite the image ignores above
+!assets/
+!assets/*.png
+!assets/*.svg
+
 # Logs
 *.log
 logs/

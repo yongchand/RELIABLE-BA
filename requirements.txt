@@ -1,9 +1,7 @@
-pytorch>=1.0.2
-matplotlib>=3.3.4	
-numpy>=1.19.2	
-python>=3.7.10	
-scipy>=1.6.1	
-uncertainty-toolbox>=0.1.0
-vs2015_runtime>=14.27.29016	
-xlrd>=1.2.0
+torch>=2.0
+numpy>=1.19.2
 pandas>=1.0.0
+scipy>=1.6.1
+matplotlib>=3.3.4
+scikit-learn>=1.0.0
+uncertainty-toolbox>=0.1.0

@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """
-Main entry point for Drug Discovery MoNIG
+Main entry point for RELIABLE-BA
 Supports training, inference, and analysis modes
 """
 import argparse
@@ -15,7 +15,7 @@ from src.analyze_uncertainty import analyze_uncertainty, visualize_uncertainty
 
 def main():
     parser = argparse.ArgumentParser(
-        description='Drug Discovery with MoNIG - Training, Inference, and Analysis',
+        description='RELIABLE-BA - Training, Inference, and Analysis (MoNIG-based)',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -39,10 +39,19 @@ Examples:
     # Data
     train_parser.add_argument('--csv_path', type=str, 
                              default='pdbbind_descriptors_with_experts_and_binding.csv',
-                             help='Path to CSV file')
+                             help='Path to CSV file (4-engine: GNINA, BIND, FlowDock, DynamicBind)')
     train_parser.add_argument('--batch_size', type=int, default=64,
                              help='Batch size')
-    
+    train_parser.add_argument('--train_ids', type=str, default='data/train_pdbs.csv',
+                             help='Train complex-ID list (default: data/train_pdbs.csv)')
+    train_parser.add_argument('--valid_ids', type=str, default='data/validation_pdbs.csv',
+                             help='Validation complex-ID list (default: data/validation_pdbs.csv)')
+    train_parser.add_argument('--test_ids', type=str, default='data/test_pdbs.csv',
+                             help='Test complex-ID list (default: data/test_pdbs.csv)')
+    train_parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
+                             metavar=('TRAIN', 'VALID', 'TEST'),
+                             help='Auto-split ratios used when ID files are absent (must sum to 1.0)')
+
     # Model
     train_parser.add_argument('--model_type', type=str, default='MoNIG',
                              choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
@@ -50,7 +59,8 @@ Examples:
                                       'MoNIG_NoContextReliability', 'MoNIG_UniformWeightAggregation',
                                       'MoNIG_ScoresOnlyReliability',
                                       'ConsensusScoring', 'EnsembleScoring',
-                                      'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG'],
+                                      'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
+                                      'Stacking', 'LearnedWeightEnsemble'],
                              help='Model type (including ablation variants and UQ baselines)')
     train_parser.add_argument('--hidden_dim', type=int, default=256,
                              help='Hidden dimension')
@@ -82,7 +92,7 @@ Examples:
                              help='Use only Expert 3 (flowdock)')
     train_parser.add_argument('--expert4_only', action='store_true',
                              help='Use only Expert 4 (DynamicBind)')
-    
+
     # Training
     train_parser.add_argument('--epochs', type=int, default=150,
                              help='Number of epochs')
@@ -106,7 +116,7 @@ Examples:
                             help='Path to trained model checkpoint')
     infer_parser.add_argument('--csv_path', type=str, 
                              default='pdbbind_descriptors_with_experts_and_binding.csv',
-                             help='Path to input CSV file')
+                             help='Path to input CSV file (4-engine: GNINA, BIND, FlowDock, DynamicBind)')
     infer_parser.add_argument('--output_path', type=str, default='test_inference_results.csv',
                              help='Path to save output CSV')
     infer_parser.add_argument('--norm_stats_path', type=str, default=None,
@@ -118,6 +128,15 @@ Examples:
                              help='Which split to run inference on')
     infer_parser.add_argument('--batch_size', type=int, default=64,
                              help='Batch size')
+    infer_parser.add_argument('--train_ids', type=str, default='data/train_pdbs.csv',
+                             help='Train complex-ID list (must match training)')
+    infer_parser.add_argument('--valid_ids', type=str, default='data/validation_pdbs.csv',
+                             help='Validation complex-ID list (must match training)')
+    infer_parser.add_argument('--test_ids', type=str, default='data/test_pdbs.csv',
+                             help='Test complex-ID list (must match training)')
+    infer_parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
+                             metavar=('TRAIN', 'VALID', 'TEST'),
+                             help='Auto-split ratios used when ID files are absent (must match training)')
     
     # Expert selection (must match training)
     infer_parser.add_argument('--expert1_only', action='store_true',
@@ -128,7 +147,7 @@ Examples:
                              help='Use only Expert 3 (flowdock) - must match training')
     infer_parser.add_argument('--expert4_only', action='store_true',
                              help='Use only Expert 4 (DynamicBind) - must match training')
-    
+
     # Model config (must match training)
     infer_parser.add_argument('--hidden_dim', type=int, default=256,
                              help='Hidden dimension (must match training)')
@@ -168,6 +187,10 @@ Examples:
             'train_drug_discovery_emb.py',
             '--csv_path', args.csv_path,
             '--batch_size', str(args.batch_size),
+            '--train_ids', args.train_ids,
+            '--valid_ids', args.valid_ids,
+            '--test_ids', args.test_ids,
+            '--split_ratios', *[str(r) for r in args.split_ratios],
             '--model_type', args.model_type,
             '--hidden_dim', str(args.hidden_dim),
             '--dropout', str(args.dropout),
@@ -187,7 +210,7 @@ Examples:
             train_args.append('--expert3_only')
         if args.expert4_only:
             train_args.append('--expert4_only')
-        
+
         # Temporarily replace sys.argv and call train_main
         old_argv = sys.argv
         sys.argv = train_args
@@ -205,6 +228,10 @@ Examples:
             '--output_path', args.output_path,
             '--split', args.split,
             '--batch_size', str(args.batch_size),
+            '--train_ids', args.train_ids,
+            '--valid_ids', args.valid_ids,
+            '--test_ids', args.test_ids,
+            '--split_ratios', *[str(r) for r in args.split_ratios],
             '--hidden_dim', str(args.hidden_dim),
             '--dropout', str(args.dropout),
             '--num_models', str(getattr(args, 'num_models', 5)),
@@ -223,7 +250,7 @@ Examples:
             infer_args.append('--expert3_only')
         if args.expert4_only:
             infer_args.append('--expert4_only')
-        
+
         # Temporarily replace sys.argv and call inference_main
         old_argv = sys.argv
         sys.argv = infer_args
@@ -234,10 +261,10 @@ Examples:
             
     elif args.mode == 'analyze':
         # Run uncertainty analysis directly
-        df, _, has_conformal = analyze_uncertainty(args.csv)
-        
+        df, _ = analyze_uncertainty(args.csv)
+
         # Create visualizations
-        visualize_uncertainty(df, args.output_prefix, has_conformal=has_conformal)
+        visualize_uncertainty(df, args.output_prefix)
         
         base = Path(args.output_prefix)
         stem = base.name

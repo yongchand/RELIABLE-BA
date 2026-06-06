@@ -1,8 +1,71 @@
+import os
 import numpy as np
 import pandas as pd
 from torch.utils.data.dataset import Dataset
 import torch
 import re
+
+
+def load_pdb_ids(file_path):
+    """Load complex/PDB IDs from a list file.
+
+    Handles both a headerless single-column list (one ID per line) and a CSV
+    with a 'name' column. Returns a list of IDs, or None if the file is missing.
+    """
+    if not file_path or not os.path.isfile(file_path):
+        return None
+    df = pd.read_csv(file_path, header=None)
+    # Headerless single-column list (most common case)
+    if len(df.columns) == 1 and str(df.iloc[0, 0]).lower() != 'name':
+        return df.iloc[:, 0].astype(str).tolist()
+    # File has a header row
+    df = pd.read_csv(file_path)
+    if 'name' in df.columns:
+        return df['name'].astype(str).tolist()
+    return df.iloc[:, 0].astype(str).tolist()
+
+
+def resolve_split_ids(csv_path, train_ids_path=None, valid_ids_path=None,
+                      test_ids_path=None, split_ratios=(0.8, 0.1, 0.1), seed=42):
+    """Resolve train/valid/test complex-ID lists.
+
+    If all three ID-list files exist, they are loaded as-is (a fixed, reproducible
+    split). Otherwise a deterministic random split by ComplexID is derived from the
+    CSV using ``split_ratios`` and ``seed`` -- this is fully determined by
+    (csv_path, split_ratios, seed), so inference can reproduce the exact same test
+    set that training used without persisting the split to disk.
+
+    Returns (train_ids, valid_ids, test_ids).
+    """
+    train_ids = load_pdb_ids(train_ids_path)
+    valid_ids = load_pdb_ids(valid_ids_path)
+    test_ids = load_pdb_ids(test_ids_path)
+
+    if train_ids is not None and valid_ids is not None and test_ids is not None:
+        print(f"Using provided split files: {train_ids_path}, {valid_ids_path}, {test_ids_path}")
+        return train_ids, valid_ids, test_ids
+
+    # Fall back to a deterministic random split by ComplexID
+    if abs(sum(split_ratios) - 1.0) > 1e-6:
+        raise ValueError(
+            f"--split_ratios must sum to 1.0, got {tuple(split_ratios)} (sum={sum(split_ratios):.4f})")
+    if 'ComplexID' not in pd.read_csv(csv_path, nrows=0).columns:
+        raise ValueError(f"CSV {csv_path} has no 'ComplexID' column; cannot auto-split.")
+
+    unique_ids = sorted(set(str(c) for c in pd.read_csv(csv_path, usecols=['ComplexID'])['ComplexID'].values))
+    rng = np.random.default_rng(seed)
+    shuffled = [unique_ids[i] for i in rng.permutation(len(unique_ids))]
+
+    n = len(shuffled)
+    n_train = int(round(split_ratios[0] * n))
+    n_valid = int(round(split_ratios[1] * n))
+    train_ids = shuffled[:n_train]
+    valid_ids = shuffled[n_train:n_train + n_valid]
+    test_ids = shuffled[n_train + n_valid:]
+    print(f"No split files found -- auto random split by ComplexID "
+          f"(seed={seed}, ratios={tuple(split_ratios)}): "
+          f"{len(train_ids)} train / {len(valid_ids)} valid / {len(test_ids)} test")
+    return train_ids, valid_ids, test_ids
 
 
 class DrugDiscoveryDatasetEmb(Dataset):
@@ -25,8 +88,21 @@ class DrugDiscoveryDatasetEmb(Dataset):
         if split == 'train':
             print(f"Found {len(emb_cols)} embedding dimensions")
         
-        # Expert score columns
-        self.expert_cols = ['GNINA_Affinity', 'BIND_pIC50', 'flowdock_score', 'DynamicBind_score']
+        # Expert score columns (ordered): the four docking engines
+        ordered_expert_cols = [
+            'GNINA_Affinity',
+            'BIND_pIC50',
+            'flowdock_score',
+            'DynamicBind_score',
+        ]
+        self.expert_cols = [col for col in ordered_expert_cols if col in df.columns]
+        if len(self.expert_cols) < 4:
+            raise ValueError(
+                f"Expected the 4 expert columns (GNINA/BIND/FlowDock/DynamicBind). "
+                f"Found {len(self.expert_cols)} in CSV: {self.expert_cols}"
+            )
+        if split == 'train':
+            print(f"Using expert columns (ordered): {self.expert_cols}")
         
         # Parse binding affinity labels and get valid indices
         labels, affinity_valid_mask = self._parse_affinity(df['Binding_Affinity'].values)

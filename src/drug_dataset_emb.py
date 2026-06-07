@@ -6,6 +6,33 @@ import torch
 import re
 
 
+# Default engine (expert) score columns, in order. Override via --engine_cols to use
+# a different set/number of engines -- the model adapts to however many are provided.
+DEFAULT_ENGINE_COLS = [
+    'GNINA_Affinity',
+    'BIND_pIC50',
+    'flowdock_score',
+    'DynamicBind_score',
+]
+
+# Suffixes stripped to turn an engine column into a short display name
+# (e.g. 'GNINA_Affinity' -> 'GNINA'). Unknown columns are shown verbatim.
+_ENGINE_NAME_SUFFIXES = ('_Affinity', '_pIC50', '_score', '_prediction', '_pred')
+
+
+def engine_display_name(col):
+    """Short, human-readable name for an engine score column."""
+    for suffix in _ENGINE_NAME_SUFFIXES:
+        if col.endswith(suffix):
+            return col[:-len(suffix)]
+    return col
+
+
+def engine_display_names(cols):
+    """Display names for a list of engine score columns."""
+    return [engine_display_name(c) for c in cols]
+
+
 def load_pdb_ids(file_path):
     """Load complex/PDB IDs from a list file.
 
@@ -74,35 +101,34 @@ class DrugDiscoveryDatasetEmb(Dataset):
     Uses explicit train/valid/test splits via PDB ID lists.
     """
     def __init__(self, csv_path, split='train', seed=42, normalization_stats=None,
-                 train_pdb_ids=None, valid_pdb_ids=None, test_pdb_ids=None):
+                 train_pdb_ids=None, valid_pdb_ids=None, test_pdb_ids=None,
+                 engine_cols=None):
         super(DrugDiscoveryDatasetEmb, self).__init__()
-        
+
         # Load data
         df = pd.read_csv(csv_path)
-        
+
         if split == 'train':
             print(f"Loaded CSV with {len(df)} rows and {len(df.columns)} columns")
-        
+
         # Extract embedding columns (Emb_0 to Emb_703)
         emb_cols = [col for col in df.columns if col.startswith('Emb_')]
         if split == 'train':
             print(f"Found {len(emb_cols)} embedding dimensions")
-        
-        # Expert score columns (ordered): the four docking engines
-        ordered_expert_cols = [
-            'GNINA_Affinity',
-            'BIND_pIC50',
-            'flowdock_score',
-            'DynamicBind_score',
-        ]
-        self.expert_cols = [col for col in ordered_expert_cols if col in df.columns]
-        if len(self.expert_cols) < 4:
+
+        # Engine (expert) score columns, in order. Defaults to the four docking
+        # engines; pass engine_cols to use a different set/number of engines.
+        ordered_expert_cols = list(engine_cols) if engine_cols else list(DEFAULT_ENGINE_COLS)
+        missing = [c for c in ordered_expert_cols if c not in df.columns]
+        if missing:
             raise ValueError(
-                f"Expected the 4 expert columns (GNINA/BIND/FlowDock/DynamicBind). "
-                f"Found {len(self.expert_cols)} in CSV: {self.expert_cols}"
+                f"Engine score column(s) not found in CSV: {missing}. "
+                f"Requested engines: {ordered_expert_cols}. "
+                f"Pass --engine_cols with column names present in your CSV."
             )
+        self.expert_cols = ordered_expert_cols
         if split == 'train':
-            print(f"Using expert columns (ordered): {self.expert_cols}")
+            print(f"Using {len(self.expert_cols)} engine columns (ordered): {self.expert_cols}")
         
         # Parse binding affinity labels and get valid indices
         labels, affinity_valid_mask = self._parse_affinity(df['Binding_Affinity'].values)

@@ -83,6 +83,9 @@ test_*.csv
 !assets/*.png
 !assets/*.svg
 
+# Generated example artifacts (checkpoints, predictions, plots)
+examples/output/
+
 # Logs
 *.log
 logs/

@@ -10,7 +10,8 @@ import torch
 
 from src.train_drug_discovery_emb import main as train_main
 from src.inference_drug_discovery import main as inference_main
-from src.analyze_uncertainty import analyze_uncertainty, visualize_uncertainty
+from src.analyze_uncertainty import analyze_uncertainty, visualize_uncertainty, load_engine_names
+from src.drug_models_emb import MODEL_TYPES
 
 
 def main():
@@ -51,16 +52,14 @@ Examples:
     train_parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
                              metavar=('TRAIN', 'VALID', 'TEST'),
                              help='Auto-split ratios used when ID files are absent (must sum to 1.0)')
+    train_parser.add_argument('--save_dir', type=str, default='saved_models',
+                             help='Directory to write checkpoints (default: saved_models)')
+    train_parser.add_argument('--engine_cols', type=str, nargs='+', default=None, metavar='COL',
+                             help='Engine score column names, in order (default: the 4 core engines)')
 
     # Model
     train_parser.add_argument('--model_type', type=str, default='MoNIG',
-                             choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
-                                      'MoNIG_NoReliabilityScaling', 'MoNIG_UniformReliability',
-                                      'MoNIG_NoContextReliability', 'MoNIG_UniformWeightAggregation',
-                                      'MoNIG_ScoresOnlyReliability',
-                                      'ConsensusScoring', 'EnsembleScoring',
-                                      'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
-                                      'Stacking', 'LearnedWeightEnsemble'],
+                             choices=MODEL_TYPES,
                              help='Model type (including ablation variants and UQ baselines)')
     train_parser.add_argument('--hidden_dim', type=int, default=256,
                              help='Hidden dimension')
@@ -128,6 +127,8 @@ Examples:
                              help='Which split to run inference on')
     infer_parser.add_argument('--batch_size', type=int, default=64,
                              help='Batch size')
+    infer_parser.add_argument('--engine_cols', type=str, nargs='+', default=None, metavar='COL',
+                             help='Engine score column names, in order (must match training)')
     infer_parser.add_argument('--train_ids', type=str, default='data/train_pdbs.csv',
                              help='Train complex-ID list (must match training)')
     infer_parser.add_argument('--valid_ids', type=str, default='data/validation_pdbs.csv',
@@ -178,7 +179,10 @@ Examples:
                                help='Path to inference results CSV (default: test_inference_results.csv)')
     analyze_parser.add_argument('--output_prefix', type=str, default='test_uncertainty',
                                help='Prefix for output files (default: test_uncertainty)')
-    
+    analyze_parser.add_argument('--engine_names', type=str, nargs='+', default=None, metavar='NAME',
+                               help='Engine display names for plot labels (default: auto-detected '
+                                    'from the inference sidecar)')
+
     args = parser.parse_args()
     
     if args.mode == 'train':
@@ -191,6 +195,7 @@ Examples:
             '--valid_ids', args.valid_ids,
             '--test_ids', args.test_ids,
             '--split_ratios', *[str(r) for r in args.split_ratios],
+            '--save_dir', args.save_dir,
             '--model_type', args.model_type,
             '--hidden_dim', str(args.hidden_dim),
             '--dropout', str(args.dropout),
@@ -210,6 +215,8 @@ Examples:
             train_args.append('--expert3_only')
         if args.expert4_only:
             train_args.append('--expert4_only')
+        if args.engine_cols:
+            train_args += ['--engine_cols', *args.engine_cols]
 
         # Temporarily replace sys.argv and call train_main
         old_argv = sys.argv
@@ -250,6 +257,8 @@ Examples:
             infer_args.append('--expert3_only')
         if args.expert4_only:
             infer_args.append('--expert4_only')
+        if args.engine_cols:
+            infer_args += ['--engine_cols', *args.engine_cols]
 
         # Temporarily replace sys.argv and call inference_main
         old_argv = sys.argv
@@ -260,11 +269,14 @@ Examples:
             sys.argv = old_argv
             
     elif args.mode == 'analyze':
+        # Resolve engine names: explicit override, else the inference sidecar.
+        engine_names = args.engine_names if args.engine_names else load_engine_names(args.csv)
+
         # Run uncertainty analysis directly
-        df, _ = analyze_uncertainty(args.csv)
+        df, _ = analyze_uncertainty(args.csv, engine_names=engine_names)
 
         # Create visualizations
-        visualize_uncertainty(df, args.output_prefix)
+        visualize_uncertainty(df, args.output_prefix, engine_names=engine_names)
         
         base = Path(args.output_prefix)
         stem = base.name
@@ -277,9 +289,6 @@ Examples:
         print(f"  • {output_dir} ->")
         print(f"      - {stem}_uct_calibration.png")
         print(f"      - {stem}_uct_intervals.png")
-        print(f"      - {stem}_uct_intervals_ordered.png")
-        print(f"      - {stem}_uct_confidence_band.png")
-        print(f"      - {stem}_custom_analysis.png")
         print(f"      - {stem}_expert_stats.png")
         print("="*80)
 

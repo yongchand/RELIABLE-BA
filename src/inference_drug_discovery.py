@@ -4,6 +4,7 @@ Analyzes expert trustworthiness and predictions for each sample
 """
 import argparse
 import os
+import json
 import random
 
 import numpy as np
@@ -11,7 +12,9 @@ import pandas as pd
 import torch
 from torch.utils.data import DataLoader
 
-from src.drug_dataset_emb import DrugDiscoveryDatasetEmb, resolve_split_ids
+from src.drug_dataset_emb import (
+    DrugDiscoveryDatasetEmb, resolve_split_ids, engine_display_names, DEFAULT_ENGINE_COLS,
+)
 from src.drug_models_emb import (
     DrugDiscoveryMoNIGEmb, DrugDiscoveryNIGEmb, DrugDiscoveryGaussianEmb,
     DrugDiscoveryBaselineEmb, DrugDiscoveryDeepEnsemble, DrugDiscoveryMCDropout,
@@ -22,7 +25,8 @@ from src.drug_models_emb import (
     DrugDiscoveryDeepEnsembleMVE,
     DrugDiscoverySVGP, DrugDiscoverySWAG,
     DrugDiscoveryConsensusScoring, DrugDiscoveryEnsembleScoring,
-    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble
+    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble,
+    MODEL_TYPES,
 )
 from src.utils import moe_nig
 
@@ -291,6 +295,10 @@ def main():
                        help='Which split to run inference on')
     parser.add_argument('--batch_size', type=int, default=64,
                        help='Batch size')
+    parser.add_argument('--engine_cols', type=str, nargs='+', default=None,
+                       metavar='COL',
+                       help='Engine (expert) score column names, in order (must match training). '
+                            f'Default: {" ".join(DEFAULT_ENGINE_COLS)}')
 
     # Split ID-list files (must match training). If all three exist they define a
     # fixed split; otherwise a deterministic auto-split by ComplexID is reproduced
@@ -307,10 +315,7 @@ def main():
     
     # Model config (must match training)
     parser.add_argument('--model_type', type=str, default=None,
-                       choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
-                                'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
-                                'ConsensusScoring', 'EnsembleScoring',
-                                'Stacking', 'LearnedWeightEnsemble'],
+                       choices=MODEL_TYPES,
                        help='Model type (auto-detected from model_path if not provided)')
     parser.add_argument('--hidden_dim', type=int, default=256,
                        help='Hidden dimension (must match training)')
@@ -388,9 +393,11 @@ def main():
     
     # Load dataset
     print(f"\nLoading {args.split} dataset...")
+    engine_cols = list(args.engine_cols) if args.engine_cols else list(DEFAULT_ENGINE_COLS)
     dataset = DrugDiscoveryDatasetEmb(
         args.csv_path, split=args.split, normalization_stats=norm_stats,
-        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids)
+        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids,
+        engine_cols=engine_cols)
     loader = DataLoader(dataset, batch_size=args.batch_size, shuffle=False)
     
     # Get dimensions
@@ -404,7 +411,7 @@ def main():
         args.expert3_only,
         args.expert4_only,
     ]
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
+    expert_names = engine_display_names(engine_cols)
     
     if sum(expert_flags) == 0:
         # Use all experts (default)
@@ -566,7 +573,14 @@ def main():
     # Save results
     print(f"\nSaving results to {args.output_path}...")
     df_results.to_csv(args.output_path, index=False)
-    
+
+    # Write engine display names (for the selected experts, in output order) to a
+    # sidecar so `analyze` can label experts correctly for any engine combination.
+    selected_engine_names = [expert_names[i] for i in expert_indices]
+    sidecar_base, _ = os.path.splitext(args.output_path)
+    with open(sidecar_base + '_engines.json', 'w') as f:
+        json.dump(selected_engine_names, f)
+
     # Print summary statistics
     print("\n" + "="*70)
     print("INFERENCE SUMMARY")

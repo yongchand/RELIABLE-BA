@@ -13,7 +13,9 @@ import torch.optim as optim
 from torch.optim.lr_scheduler import ReduceLROnPlateau
 from torch.utils.data import DataLoader
 
-from src.drug_dataset_emb import DrugDiscoveryDatasetEmb, resolve_split_ids
+from src.drug_dataset_emb import (
+    DrugDiscoveryDatasetEmb, resolve_split_ids, engine_display_names, DEFAULT_ENGINE_COLS,
+)
 from src.drug_models_emb import (
     DrugDiscoveryMoNIGEmb, DrugDiscoveryNIGEmb, DrugDiscoveryGaussianEmb,
     DrugDiscoveryBaselineEmb, DrugDiscoveryDeepEnsemble, DrugDiscoveryMCDropout,
@@ -24,7 +26,8 @@ from src.drug_models_emb import (
     DrugDiscoverySoftmaxMoE,
     DrugDiscoveryDeepEnsembleMVE,
     DrugDiscoverySVGP, DrugDiscoverySWAG,
-    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble
+    DrugDiscoveryStacking, DrugDiscoveryLearnedWeightEnsemble,
+    MODEL_TYPES,
 )
 from src.utils import moe_nig, criterion_nig as criterion_nig_original
 
@@ -117,7 +120,7 @@ def set_seed(seed):
     if torch.cuda.is_available():
         torch.cuda.manual_seed(seed)
         torch.cuda.manual_seed_all(seed)
-    # Set deterministic behavior for cuDNN
+
     torch.backends.cudnn.deterministic = True
     torch.backends.cudnn.benchmark = False
 
@@ -386,16 +389,16 @@ def main():
     parser.add_argument('--split_ratios', type=float, nargs=3, default=[0.8, 0.1, 0.1],
                        metavar=('TRAIN', 'VALID', 'TEST'),
                        help='Train/valid/test ratios for auto-split when ID files are absent (must sum to 1.0)')
+    parser.add_argument('--save_dir', type=str, default='saved_models',
+                       help='Directory to write model checkpoints and normalization stats (default: saved_models)')
+    parser.add_argument('--engine_cols', type=str, nargs='+', default=None,
+                       metavar='COL',
+                       help='Engine (expert) score column names, in order. '
+                            f'Default: {" ".join(DEFAULT_ENGINE_COLS)}')
 
     # Model
     parser.add_argument('--model_type', type=str, default='MoNIG',
-                       choices=['MoNIG', 'NIG', 'Gaussian', 'Baseline', 'DeepEnsemble', 'MCDropout',
-                                'MoNIG_NoReliabilityScaling', 'MoNIG_UniformReliability',
-                                'MoNIG_NoContextReliability', 'MoNIG_UniformWeightAggregation',
-                                'MoNIG_ScoresOnlyReliability',
-                                'ConsensusScoring', 'EnsembleScoring',
-                                'SoftmaxMoE', 'DeepEnsembleMVE', 'SVGP', 'SWAG',
-                                'Stacking', 'LearnedWeightEnsemble'],
+                       choices=MODEL_TYPES,
                        help='Model type (including ablation variants and UQ baselines)')
     parser.add_argument('--hidden_dim', type=int, default=256,
                        help='Hidden dimension')
@@ -457,14 +460,14 @@ def main():
         getattr(args, 'expert4_only', False),
     ]
     expert_mode = sum(expert_flags)
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
+    # Resolve engine columns and their display names (configurable via --engine_cols)
+    engine_cols = list(args.engine_cols) if args.engine_cols else list(DEFAULT_ENGINE_COLS)
+    expert_names = engine_display_names(engine_cols)
 
     if expert_mode == 0:
-        # Use all experts (default)
-        args.expert1_only = args.expert2_only = True
-        args.expert3_only = True
-        args.expert4_only = True
-        expert_config = "All Experts (GNINA, BIND, flowdock, DynamicBind)"
+        # Use all experts (default): leave the expert_only flags unset so the
+        # selection below defaults to every available engine, whatever the count.
+        expert_config = f"All Experts ({', '.join(expert_names)})"
     elif expert_mode == 1:
         # Use single expert
         selected_idx = [i for i, flag in enumerate(expert_flags) if flag][0]
@@ -501,17 +504,20 @@ def main():
     print("\nLoading datasets...")
     train_dataset = DrugDiscoveryDatasetEmb(
         args.csv_path, split='train', seed=args.seed,
-        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids)
+        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids,
+        engine_cols=engine_cols)
     norm_stats = {
         'mean': train_dataset.emb_mean,
         'std': train_dataset.emb_std
     }
     valid_dataset = DrugDiscoveryDatasetEmb(
         args.csv_path, split='valid', seed=args.seed, normalization_stats=norm_stats,
-        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids)
+        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids,
+        engine_cols=engine_cols)
     test_dataset = DrugDiscoveryDatasetEmb(
         args.csv_path, split='test', seed=args.seed, normalization_stats=norm_stats,
-        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids)
+        train_pdb_ids=train_pdb_ids, valid_pdb_ids=valid_pdb_ids, test_pdb_ids=test_pdb_ids,
+        engine_cols=engine_cols)
     
     train_loader = DataLoader(train_dataset, batch_size=args.batch_size, shuffle=True)
     valid_loader = DataLoader(valid_dataset, batch_size=args.batch_size, shuffle=False)
@@ -533,7 +539,7 @@ def main():
         print(f"  Warning: Requested expert indices {selected_experts} but only {num_experts} available; truncating.")
         selected_experts = [i for i in selected_experts if i < num_experts]
     
-    expert_names_all = ['GNINA', 'BIND', 'flowdock', 'DynamicBind'][:num_experts]
+    expert_names_all = expert_names[:num_experts]
     if len(selected_experts) == 0:
         # Default: use all available experts
         expert_indices = list(range(num_experts))
@@ -660,9 +666,9 @@ def main():
     max_patience = 30
     
     # Precompute where to save model/stats
-    os.makedirs('saved_models', exist_ok=True)
-    model_path = f'saved_models/best_{args.model_type}_emb.pt'
-    norm_stats_path = f'saved_models/best_{args.model_type}_emb_norm_stats.npz'
+    os.makedirs(args.save_dir, exist_ok=True)
+    model_path = os.path.join(args.save_dir, f'best_{args.model_type}_emb.pt')
+    norm_stats_path = os.path.join(args.save_dir, f'best_{args.model_type}_emb_norm_stats.npz')
 
     for epoch in range(1, args.epochs + 1):
         # Train

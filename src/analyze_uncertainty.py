@@ -2,7 +2,14 @@
 Comprehensive Uncertainty Analysis for MoNIG Inference Results
 Uses uncertainty_toolbox for rigorous uncertainty quantification metrics
 """
+import os
+import sys
+import json
 from pathlib import Path
+
+# Allow running this file directly (python src/analyze_uncertainty.py) as well as
+# being imported as src.analyze_uncertainty.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import matplotlib.pyplot as plt
 import numpy as np
@@ -11,6 +18,38 @@ from scipy.stats import norm
 
 # Import uncertainty_toolbox
 import uncertainty_toolbox as uct
+
+from src.drug_dataset_emb import DEFAULT_ENGINE_COLS, engine_display_names
+
+
+def load_engine_names(csv_path):
+    """Load engine display names from the sidecar written next to an inference CSV.
+
+    Inference writes ``<output>_engines.json`` alongside the predictions CSV. Returns
+    the list of names, or None if the sidecar is missing/unreadable.
+    """
+    base, _ = os.path.splitext(str(csv_path))
+    sidecar = base + '_engines.json'
+    if os.path.isfile(sidecar):
+        try:
+            with open(sidecar) as f:
+                names = json.load(f)
+            if isinstance(names, list) and names:
+                return [str(x) for x in names]
+        except Exception:
+            return None
+    return None
+
+
+def resolve_expert_names(num_experts, engine_names=None):
+    """Return a label for each expert.
+
+    Uses ``engine_names`` when provided (e.g. from the sidecar or --engine_names),
+    otherwise falls back to the default engine names. Always padded/truncated to
+    exactly ``num_experts`` entries, with a generic ``Engine N`` for any extras.
+    """
+    names = list(engine_names) if engine_names else engine_display_names(DEFAULT_ENGINE_COLS)
+    return [names[i] if i < len(names) else f'Engine {i + 1}' for i in range(num_experts)]
 
 
 def compute_interval_ece(y_pred, y_std, y_true):
@@ -29,11 +68,16 @@ def compute_picp(y_pred, y_std, y_true, coverage=0.95):
     inside = (y_true >= lower) & (y_true <= upper)
     return float(np.mean(inside))
 
-def analyze_uncertainty(csv_path):
+def analyze_uncertainty(csv_path, engine_names=None):
     """
     Comprehensive uncertainty analysis using uncertainty_toolbox
     """
     df = pd.read_csv(csv_path)
+
+    # Resolve engine display names: explicit override, else the sidecar written by
+    # inference, else the default engine names.
+    if engine_names is None:
+        engine_names = load_engine_names(csv_path)
 
     # Calculate prediction errors
     df['MoNIG_Error'] = np.abs(df['MoNIG_Prediction'] - df['True_Affinity'])
@@ -108,7 +152,7 @@ def analyze_uncertainty(csv_path):
     print("\n\nEXPERT-WISE CALIBRATION METRICS")
     print("-" * 80)
     
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
+    expert_names = resolve_expert_names(num_experts, engine_names)
     for j in range(num_experts):
         expert_num = j + 1
         expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
@@ -144,7 +188,7 @@ def analyze_uncertainty(csv_path):
     ]
     
     # Add expert-specific metrics dynamically
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
+    expert_names = resolve_expert_names(num_experts, engine_names)
     for j in range(num_experts):
         expert_num = j + 1
         expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
@@ -195,7 +239,7 @@ def analyze_uncertainty(csv_path):
     print(f"  Avg Aleatoric:         {high_unc['MoNIG_Aleatoric'].mean():.4f}")
     
     error_increase = (high_unc['MoNIG_Error'].mean() / low_unc['MoNIG_Error'].mean() - 1) * 100
-    print(f"\n  Error increase from low→high uncertainty: {error_increase:+.1f}%")
+    print(f"\n  Error increase from low->high uncertainty: {error_increase:+.1f}%")
     
     # ===== 5. Most/Least Certain Predictions =====
     print("\n\nMOST CERTAIN PREDICTIONS (Top 5)")
@@ -237,304 +281,12 @@ def analyze_uncertainty(csv_path):
     print(f"  Avg MoNIG Epistemic:  {high_disagreement['MoNIG_Epistemic'].mean():.4f}")
     print(f"  Avg MoNIG Error:      {high_disagreement['MoNIG_Error'].mean():.4f}")
     
-    # ===== 7. MoNIG Identifies When NOT to Trust Engines =====
-    print("\n\nMoNIG IDENTIFIES WHEN NOT TO TRUST ENGINES")
-    print("-" * 80)
-    print("\nThis section demonstrates that MoNIG correctly identifies low confidence")
-    print("when individual engines are wrong and have high epistemic uncertainty.")
-    
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
-    
-    # Define thresholds: "wrong" = error > median error, "high epistemic" = > 75th percentile
-    error_thresholds = {}
-    epistemic_thresholds = {}
-    
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        
-        # Threshold: expert is "wrong" if error > median error
-        error_thresholds[j] = df[f'Expert{expert_num}_Error'].median()
-        # Threshold: expert has "high epistemic" if > 75th percentile
-        epistemic_thresholds[j] = df[f'Expert{expert_num}_Epistemic'].quantile(0.75)
-    
-    # MoNIG high epistemic threshold
-    monig_high_epistemic_thresh = df['MoNIG_Epistemic'].quantile(0.75)
-    
-    print(f"\nThresholds:")
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        print(f"  {expert_name}: Error > {error_thresholds[j]:.4f}, Epistemic > {epistemic_thresholds[j]:.4f}")
-    print(f"  MoNIG: Epistemic > {monig_high_epistemic_thresh:.4f}")
-    
-    # Find cases for each expert
-    untrustworthy_cases = {}
-    
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        
-        # Find cases where expert is wrong AND has high epistemic uncertainty
-        wrong_mask = df[f'Expert{expert_num}_Error'] > error_thresholds[j]
-        high_epistemic_mask = df[f'Expert{expert_num}_Epistemic'] > epistemic_thresholds[j]
-        untrustworthy = df[wrong_mask & high_epistemic_mask].copy()
-        
-        untrustworthy_cases[j] = untrustworthy
-        
-        print(f"\n{expert_name} Untrustworthy Cases (Wrong + High Epistemic):")
-        print(f"   Found {len(untrustworthy)} cases")
-        
-        if len(untrustworthy) > 0:
-            # Check if MoNIG also has high epistemic in these cases
-            monig_also_uncertain = untrustworthy[untrustworthy['MoNIG_Epistemic'] > monig_high_epistemic_thresh]
-            print(f"   MoNIG also uncertain in {len(monig_also_uncertain)}/{len(untrustworthy)} cases ({len(monig_also_uncertain)/len(untrustworthy)*100:.1f}%)")
-            
-            # Show top 5 clearest examples
-            if len(untrustworthy) > 0:
-                # Sort by error (most wrong) and epistemic (highest uncertainty)
-                untrustworthy_sorted = untrustworthy.sort_values(
-                    by=[f'Expert{expert_num}_Error', f'Expert{expert_num}_Epistemic'], 
-                    ascending=False
-                ).head(5)
-                
-                print(f"\n   Top 5 clearest examples:")
-                display_cols = ['ComplexID', 'True_Affinity', 
-                               f'Expert{expert_num}_Prediction', f'Expert{expert_num}_Error',
-                               f'Expert{expert_num}_Epistemic', 
-                               'MoNIG_Prediction', 'MoNIG_Epistemic']
-                print(untrustworthy_sorted[display_cols].to_string(index=False))
-        else:
-            print(f"   No cases found matching criteria")
-    
-    # Summary: How often does MoNIG correctly identify untrustworthy experts?
-    print(f"\n\nSUMMARY: MoNIG's Ability to Identify Untrustworthy Engines")
-    print("-" * 80)
-    
-    all_untrustworthy = set()
-    for j in range(num_experts):
-        if len(untrustworthy_cases[j]) > 0:
-            all_untrustworthy.update(untrustworthy_cases[j].index)
-    
-    if len(all_untrustworthy) > 0:
-        all_untrustworthy_df = df.loc[list(all_untrustworthy)]
-        monig_correctly_uncertain = all_untrustworthy_df[
-            all_untrustworthy_df['MoNIG_Epistemic'] > monig_high_epistemic_thresh
-        ]
-        
-        print(f"Total cases where ANY expert is untrustworthy: {len(all_untrustworthy)}")
-        print(f"MoNIG correctly uncertain (high epistemic) in: {len(monig_correctly_uncertain)} cases")
-        print(f"Success rate: {len(monig_correctly_uncertain)/len(all_untrustworthy)*100:.1f}%")
-        print(f"\nThis demonstrates that MoNIG correctly identifies when NOT to trust engines!")
-        print(f"   When individual engines are wrong and uncertain, MoNIG also shows high epistemic uncertainty.")
-    else:
-        print("No untrustworthy cases found in this dataset.")
-    
-    # ===== 8. Practical Recommendations =====
-    print("\n\nPRACTICAL RECOMMENDATIONS")
-    print("-" * 80)
-    
-    # Define thresholds
-    high_epistemic_thresh = df['MoNIG_Epistemic'].quantile(0.75)
-    high_aleatoric_thresh = df['MoNIG_Aleatoric'].quantile(0.75)
-    
-    high_epistemic = df[df['MoNIG_Epistemic'] > high_epistemic_thresh]
-    high_aleatoric = df[df['MoNIG_Aleatoric'] > high_aleatoric_thresh]
-    
-    print(f"High Epistemic Uncertainty cases (n={len(high_epistemic)}, >{high_epistemic_thresh:.4f}):")
-    print(f"  → Model is uncertain. Consider:")
-    print(f"    • Collecting more training data similar to these cases")
-    print(f"    • Active learning: prioritize these for expert annotation")
-    print(f"    • Model may need more capacity or better features")
-    
-    print(f"\nHigh Aleatoric Uncertainty cases (n={len(high_aleatoric)}, >{high_aleatoric_thresh:.4f}):")
-    print(f"  → Inherent data noise. Consider:")
-    print(f"    • These predictions have fundamental limits")
-    print(f"    • May need better experimental measurements")
-    print(f"    • Ensemble or repeated measurements may help")
-    
-    # Calibration quality assessment
-    print(f"\nCalibration Assessment:")
-    avg_cal = calibration_metrics.get('ma_cal', None)
-    if avg_cal is not None:
-        if avg_cal < 0.1:
-            print(f"  Excellent calibration (ma_cal={avg_cal:.4f})")
-        elif avg_cal < 0.3:
-            print(f"  Moderate calibration (ma_cal={avg_cal:.4f})")
-        else:
-            print(f"  Poor calibration (ma_cal={avg_cal:.4f}) - uncertainties need adjustment")
-    else:
-        print(f"  Calibration metric not available")
-    
     print("\n" + "="*80)
     
     return df, metrics
 
 
-def plot_uncertainty_as_risk_estimator(df, output_dir, stem):
-    """
-    Create Uncertainty as Risk-Estimator plot.
-    
-    This plot shows how well uncertainty predicts prediction error/risk.
-    Key diagnostic for uncertainty quantification quality.
-    """
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    fig.suptitle('Uncertainty as Risk Estimator', fontsize=16, fontweight='bold')
-    
-    # Compute total uncertainty and error
-    total_uncertainty = df['MoNIG_Total_Uncertainty'].values
-    error = df['MoNIG_Error'].values
-    epistemic = df['MoNIG_Epistemic'].values
-    aleatoric = df['MoNIG_Aleatoric'].values
-    
-    # Plot 1: Scatter plot - Total Uncertainty vs Error
-    ax1 = axes[0, 0]
-    scatter = ax1.scatter(total_uncertainty, error, alpha=0.5, s=20, c=error, cmap='plasma')
-    ax1.set_xlabel('Total Uncertainty (Epistemic + Aleatoric)')
-    ax1.set_ylabel('Prediction Error |y_true - y_pred|')
-    ax1.set_title('Uncertainty vs Error (Scatter)')
-    ax1.grid(alpha=0.3)
-    plt.colorbar(scatter, ax=ax1, label='Error')
-    
-    # Add correlation coefficient
-    corr = np.corrcoef(total_uncertainty, error)[0, 1]
-    ax1.text(0.05, 0.95, f'Correlation: {corr:.3f}', transform=ax1.transAxes,
-             bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5),
-             verticalalignment='top', fontsize=11)
-    
-    # Plot 2: Binned Analysis - Average Error per Uncertainty Quantile
-    ax2 = axes[0, 1]
-    df_temp = df.copy()
-    df_temp['Uncertainty_Quantile'] = pd.qcut(total_uncertainty, q=10, labels=False, duplicates='drop')
-    quantile_stats = df_temp.groupby('Uncertainty_Quantile', observed=True).agg({
-        'MoNIG_Error': ['mean', 'std', 'count'],
-        'MoNIG_Total_Uncertainty': 'mean'
-    }).reset_index()
-    
-    quantile_stats.columns = ['Quantile', 'Mean_Error', 'Std_Error', 'Count', 'Mean_Uncertainty']
-    quantile_stats = quantile_stats.sort_values('Mean_Uncertainty')
-    
-    ax2.errorbar(quantile_stats['Mean_Uncertainty'], quantile_stats['Mean_Error'],
-                yerr=quantile_stats['Std_Error'], fmt='o-', linewidth=2, markersize=8,
-                capsize=5, capthick=2, label='Mean Error ± Std')
-    
-    # Ideal line: if uncertainty perfectly predicts error, they should be proportional
-    if len(quantile_stats) > 1 and quantile_stats['Mean_Uncertainty'].max() > 0:
-        ideal_slope = quantile_stats['Mean_Error'].max() / quantile_stats['Mean_Uncertainty'].max()
-        ideal_line = ideal_slope * quantile_stats['Mean_Uncertainty']
-        ax2.plot(quantile_stats['Mean_Uncertainty'], ideal_line, 'r--', 
-                linewidth=2, alpha=0.5, label='Ideal (proportional)')
-    
-    ax2.set_xlabel('Mean Uncertainty (per quantile)')
-    ax2.set_ylabel('Mean Prediction Error')
-    ax2.set_title('Uncertainty Quantiles vs Average Error')
-    ax2.legend()
-    ax2.grid(alpha=0.3)
-    
-    # Plot 3: Epistemic vs Aleatoric as Risk Estimators
-    ax3 = axes[1, 0]
-    
-    # Create bins for epistemic and aleatoric
-    try:
-        epistemic_bins = pd.qcut(epistemic, q=5, labels=['Very Low', 'Low', 'Medium', 'High', 'Very High'], duplicates='drop')
-        aleatoric_bins = pd.qcut(aleatoric, q=5, labels=['Very Low', 'Low', 'Medium', 'High', 'Very High'], duplicates='drop')
-        
-        df_temp2 = df.copy()
-        df_temp2['Epistemic_Bin'] = epistemic_bins
-        df_temp2['Aleatoric_Bin'] = aleatoric_bins
-        
-        # Heatmap: Average error for each epistemic/aleatoric combination
-        error_heatmap = df_temp2.groupby(['Epistemic_Bin', 'Aleatoric_Bin'], observed=True)['MoNIG_Error'].mean().unstack()
-        
-        im = ax3.imshow(error_heatmap.values, cmap='YlOrRd', aspect='auto', origin='lower')
-        ax3.set_xticks(range(len(error_heatmap.columns)))
-        ax3.set_xticklabels(error_heatmap.columns, rotation=45, ha='right')
-        ax3.set_yticks(range(len(error_heatmap.index)))
-        ax3.set_yticklabels(error_heatmap.index)
-        ax3.set_xlabel('Aleatoric Uncertainty Level')
-        ax3.set_ylabel('Epistemic Uncertainty Level')
-        ax3.set_title('Average Error by Uncertainty Type')
-        plt.colorbar(im, ax=ax3, label='Mean Error')
-    except Exception as e:
-        ax3.text(0.5, 0.5, f'Could not create heatmap:\n{str(e)}', 
-                transform=ax3.transAxes, ha='center', va='center')
-        ax3.set_title('Average Error by Uncertainty Type')
-    
-    # Plot 4: Risk Estimation Quality Metrics
-    ax4 = axes[1, 1]
-    ax4.axis('off')
-    
-    # Compute various risk estimation metrics
-    metrics_text = "Risk Estimation Quality Metrics\n" + "="*50 + "\n\n"
-    
-    # Correlation metrics
-    corr_total = np.corrcoef(total_uncertainty, error)[0, 1]
-    corr_epistemic = np.corrcoef(epistemic, error)[0, 1]
-    corr_aleatoric = np.corrcoef(aleatoric, error)[0, 1]
-    
-    metrics_text += f"Correlation Coefficients:\n"
-    metrics_text += f"  Total Uncertainty:     {corr_total:+.4f}\n"
-    metrics_text += f"  Epistemic Uncertainty: {corr_epistemic:+.4f}\n"
-    metrics_text += f"  Aleatoric Uncertainty: {corr_aleatoric:+.4f}\n\n"
-    
-    # Quantile analysis
-    low_unc_q = np.percentile(total_uncertainty, 25)
-    high_unc_q = np.percentile(total_uncertainty, 75)
-    
-    low_unc_mask = total_uncertainty <= low_unc_q
-    high_unc_mask = total_uncertainty >= high_unc_q
-    
-    error_ratio = None
-    if np.sum(low_unc_mask) > 0 and np.sum(high_unc_mask) > 0:
-        low_unc_error = df.loc[low_unc_mask, 'MoNIG_Error'].mean()
-        high_unc_error = df.loc[high_unc_mask, 'MoNIG_Error'].mean()
-        error_ratio = high_unc_error / low_unc_error if low_unc_error > 0 else np.nan
-        
-        metrics_text += f"Error by Uncertainty Quartiles:\n"
-        metrics_text += f"  Low Uncertainty (Q1):  {low_unc_error:.4f}\n"
-        metrics_text += f"  High Uncertainty (Q4):  {high_unc_error:.4f}\n"
-        metrics_text += f"  Error Ratio (Q4/Q1):   {error_ratio:.2f}x\n\n"
-    else:
-        error_ratio = np.nan
-        metrics_text += "Error by Uncertainty Quartiles:\n"
-        metrics_text += "  (Insufficient data for quartile analysis)\n\n"
-    
-    # Risk estimation quality
-    if corr_total > 0.5:
-        quality = "Excellent"
-    elif corr_total > 0.3:
-        quality = "Moderate"
-    elif corr_total > 0.1:
-        quality = "Weak"
-    else:
-        quality = "Poor"
-    
-    metrics_text += f"Risk Estimation Quality: {quality}\n"
-    metrics_text += f"  (Based on correlation: {corr_total:.3f})\n\n"
-    
-    # Coverage analysis
-    if error_ratio is not None and not np.isnan(error_ratio):
-        if error_ratio > 1.5:
-            metrics_text += "High uncertainty cases have significantly higher error\n"
-        elif error_ratio > 1.2:
-            metrics_text += "Moderate difference between low/high uncertainty cases\n"
-        else:
-            metrics_text += "Uncertainty does not reliably predict error\n"
-    
-    ax4.text(0.05, 0.95, metrics_text, transform=ax4.transAxes,
-            fontsize=10, verticalalignment='top', family='monospace',
-            bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
-    
-    plt.tight_layout()
-    risk_path = output_dir / f'{stem}_uncertainty_risk_estimator.png'
-    plt.savefig(risk_path, dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"  Saved: {risk_path}")
-    
-    return corr_total, error_ratio
-
-
-def visualize_uncertainty(df, output_prefix='uncertainty'):
+def visualize_uncertainty(df, output_prefix='uncertainty', engine_names=None):
     """
     Create comprehensive uncertainty visualizations using uncertainty_toolbox
     """
@@ -578,196 +330,14 @@ def visualize_uncertainty(df, output_prefix='uncertainty'):
     except Exception as e:
         print(f"  Skipped intervals plot: {e}")
     
-    try:
-        _ = uct.viz.plot_intervals_ordered(y_pred, y_std, y_true, n_subset=min(200, len(y_pred)))
-        ordered_path = output_dir / f'{stem}_uct_intervals_ordered.png'
-        plt.savefig(ordered_path, dpi=300, bbox_inches='tight')
-        print(f"  Saved: {ordered_path}")
-        plt.close()
-    except Exception as e:
-        print(f"  Skipped ordered intervals plot: {e}")
-    
-    try:
-        x_vals = np.arange(len(y_true))
-        _ = uct.viz.plot_xy(
-            y_pred,
-            y_std,
-            y_true,
-            x_vals,
-            num_stds_confidence_bound=2
-        )
-        conf_path = output_dir / f'{stem}_uct_confidence_band.png'
-        plt.savefig(conf_path, dpi=300, bbox_inches='tight')
-        print(f"  Saved: {conf_path}")
-        plt.close()
-    except Exception as e:
-        print(f"  Skipped confidence band plot: {e}")
-    
-    # ===== 2. Custom plots for epistemic/aleatoric and expert analysis =====
-    fig = plt.figure(figsize=(20, 12))
-    
-    # Row 1: Epistemic vs Aleatoric
-    ax1 = plt.subplot(3, 4, 1)
-    scatter = ax1.scatter(df['MoNIG_Epistemic'], df['MoNIG_Aleatoric'], 
-                         c=df['MoNIG_Error'], alpha=0.6, cmap='viridis', s=30)
-    ax1.set_xlabel('Epistemic Uncertainty')
-    ax1.set_ylabel('Aleatoric Uncertainty')
-    ax1.set_title('Epistemic vs Aleatoric (colored by error)')
-    plt.colorbar(scatter, ax=ax1, label='Prediction Error')
-    ax1.plot([0, max(df['MoNIG_Epistemic'].max(), df['MoNIG_Aleatoric'].max())],
-             [0, max(df['MoNIG_Epistemic'].max(), df['MoNIG_Aleatoric'].max())],
-             'r--', alpha=0.3, label='Equal')
-    ax1.legend()
-    
-    # Epistemic/Aleatoric Ratio Distribution
-    ax2 = plt.subplot(3, 4, 2)
-    epistemic_ratio = df['MoNIG_Epistemic'] / (df['MoNIG_Epistemic'] + df['MoNIG_Aleatoric'])
-    ax2.hist(epistemic_ratio, bins=50, alpha=0.7, color='steelblue', edgecolor='black')
-    ax2.axvline(0.5, color='red', linestyle='--', linewidth=2, label='Equal split')
-    ax2.set_xlabel('Epistemic / (Epistemic + Aleatoric)')
-    ax2.set_ylabel('Count')
-    ax2.set_title('Uncertainty Type Distribution')
-    ax2.legend()
-    
-    # Uncertainty by Error Quantile
-    ax3 = plt.subplot(3, 4, 3)
-    df['Error_Quantile'] = pd.qcut(df['MoNIG_Error'], q=4, labels=['Q1 (Low)', 'Q2', 'Q3', 'Q4 (High)'])
-    error_groups = df.groupby('Error_Quantile', observed=True)[['MoNIG_Epistemic', 'MoNIG_Aleatoric']].mean()
-    error_groups.plot(kind='bar', ax=ax3, color=['#FF6B6B', '#4ECDC4'])
-    ax3.set_xlabel('Error Quantile')
-    ax3.set_ylabel('Average Uncertainty')
-    ax3.set_title('Uncertainty by Error Quantile')
-    ax3.legend(['Epistemic', 'Aleatoric'])
-    plt.setp(ax3.xaxis.get_majorticklabels(), rotation=45)
-    
-    # Per-Expert Epistemic Uncertainty
-    ax4 = plt.subplot(3, 4, 4)
-    expert_epistemic_data = [df[f'Expert{j+1}_Epistemic'].values for j in range(num_experts)]
-    expert_epistemic_data.append(df['MoNIG_Epistemic'].values)
-    positions = list(range(1, num_experts + 2))
-    expert_labels = [f'Expert {j+1}' for j in range(num_experts)] + ['MoNIG']
-    _ = ax4.boxplot(expert_epistemic_data, 
-                     positions=positions, widths=0.6, patch_artist=True,
-                     boxprops=dict(facecolor='lightblue', alpha=0.7))
-    ax4.set_xticklabels(expert_labels)
-    ax4.set_ylabel('Epistemic Uncertainty')
-    ax4.set_title('Epistemic Uncertainty Comparison')
-    ax4.grid(axis='y', alpha=0.3)
-    
-    # Row 2: Expert Analysis
-    # Expert Confidence Distribution
-    ax5 = plt.subplot(3, 4, 5)
-    colors = ['coral', 'skyblue', 'lightgreen', 'orange', 'purple']
-    for j in range(num_experts):
-        expert_num = j + 1
-        ax5.hist(df[f'Expert{expert_num}_Confidence_nu'], bins=50, alpha=0.6, 
-                label=f'Expert {expert_num}', density=True, color=colors[j % len(colors)])
-    ax5.set_xlabel('Confidence (ν)')
-    ax5.set_ylabel('Density')
-    ax5.set_title('Expert Confidence Distribution')
-    ax5.legend()
-    ax5.set_yscale('log')
-    
-    # Expert Weights Distribution
-    ax6 = plt.subplot(3, 4, 6)
-    for j in range(num_experts):
-        expert_num = j + 1
-        ax6.hist(df[f'Expert{expert_num}_Weight'], bins=50, alpha=0.6, 
-                label=f'Expert {expert_num}', color=colors[j % len(colors)])
-    ax6.set_xlabel('Expert Weight')
-    ax6.set_ylabel('Count')
-    ax6.set_title('MoNIG Expert Weight Distribution')
-    ax6.legend()
-    if num_experts > 1:
-        ax6.axvline(1.0/num_experts, color='red', linestyle='--', alpha=0.5, label='Equal weight')
-    
-    # Expert Disagreement vs MoNIG Epistemic
-    ax7 = plt.subplot(3, 4, 7)
-    if 'Expert_Disagreement' not in df.columns:
-        # Compute if not already present
-        predictions = [df[f'Expert{j+1}_Prediction'].values for j in range(num_experts)]
-        max_disagreements = []
-        for i in range(len(df)):
-            max_disag = max(abs(predictions[j][i] - predictions[k][i]) 
-                          for j in range(num_experts) 
-                          for k in range(j+1, num_experts)) if num_experts >= 2 else 0.0
-            max_disagreements.append(max_disag)
-        df['Expert_Disagreement'] = max_disagreements
-    scatter = ax7.scatter(df['Expert_Disagreement'], df['MoNIG_Epistemic'], 
-                         c=df['MoNIG_Error'], alpha=0.5, s=30, cmap='plasma')
-    ax7.set_xlabel('Expert Disagreement (max pairwise)')
-    ax7.set_ylabel('MoNIG Epistemic Uncertainty')
-    ax7.set_title('Expert Disagreement vs Epistemic')
-    plt.colorbar(scatter, ax=ax7, label='Error')
-    
-    # Confidence vs Error by Expert
-    ax8 = plt.subplot(3, 4, 8)
-    for j in range(num_experts):
-        expert_num = j + 1
-        ax8.scatter(df[f'Expert{expert_num}_Confidence_nu'], df[f'Expert{expert_num}_Error'], 
-                   alpha=0.4, s=20, label=f'Expert {expert_num}', color=colors[j % len(colors)])
-    ax8.set_xlabel('Confidence (ν)')
-    ax8.set_ylabel('Prediction Error')
-    ax8.set_title('Confidence vs Error (by Expert)')
-    ax8.legend()
-    ax8.set_xscale('log')
-    
-    # Row 3: More analysis
-    # MAE comparison
-    ax9 = plt.subplot(3, 4, 9)
-    mae_data = [df[f'Expert{j+1}_Error'].mean() for j in range(num_experts)]
-    mae_data.append(df['MoNIG_Error'].mean())
-    mae_labels = [f'Expert {j+1}' for j in range(num_experts)] + ['MoNIG']
-    mae_colors = colors[:num_experts] + ['lightgreen']
-    bars = ax9.bar(mae_labels, mae_data, color=mae_colors)
-    ax9.set_ylabel('Mean Absolute Error')
-    ax9.set_title('Prediction Accuracy Comparison')
-    ax9.grid(axis='y', alpha=0.3)
-    # Add values on bars
-    for bar in bars:
-        height = bar.get_height()
-        ax9.text(bar.get_x() + bar.get_width()/2., height,
-                f'{height:.3f}', ha='center', va='bottom')
-    
-    # Prediction scatter plots for experts (show first 2 experts)
-    min_val = df['True_Affinity'].min()
-    max_val = df['True_Affinity'].max()
-    for j in range(min(2, num_experts)):
-        expert_num = j + 1
-        ax_idx = 10 + j
-        if ax_idx <= 11:  # Only plot in ax10 and ax11
-            ax = plt.subplot(3, 4, ax_idx)
-            ax.scatter(df['True_Affinity'], df[f'Expert{expert_num}_Prediction'], 
-                      alpha=0.4, s=20, color=colors[j % len(colors)])
-            ax.plot([min_val, max_val], [min_val, max_val], 'k--', alpha=0.5)
-            ax.set_xlabel('True Affinity')
-            ax.set_ylabel(f'Expert {expert_num} Prediction')
-            ax.set_title(f'Expert {expert_num}: Predicted vs True')
-            ax.grid(alpha=0.3)
-    
-    # Prediction scatter: MoNIG vs True
-    ax12 = plt.subplot(3, 4, 12)
-    ax12.scatter(df['True_Affinity'], df['MoNIG_Prediction'], alpha=0.4, s=20, color='lightgreen')
-    ax12.plot([min_val, max_val], [min_val, max_val], 'k--', alpha=0.5)
-    ax12.set_xlabel('True Affinity')
-    ax12.set_ylabel('MoNIG Prediction')
-    ax12.set_title('MoNIG: Predicted vs True')
-    ax12.grid(alpha=0.3)
-    
-    plt.tight_layout()
-    custom_path = output_dir / f'{stem}_custom_analysis.png'
-    plt.savefig(custom_path, dpi=300, bbox_inches='tight')
-    print(f"\n  Saved: {custom_path}")
-    plt.close()
-    
-    # ===== 3. Focused expert diagnostics =====
+    # ===== 2. Expert diagnostics =====
     fig_diag, axes = plt.subplots(1, 3, figsize=(18, 5))
     
     # Compute bins from all experts
     all_confidences = np.concatenate([df[f'Expert{j+1}_Confidence_nu'].values for j in range(num_experts)])
     bins = np.logspace(np.log10(max(all_confidences.min(), 1e-3)),
                        np.log10(all_confidences.max()), 40)
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
+    expert_names = resolve_expert_names(num_experts, engine_names)
     for j in range(num_experts):
         expert_num = j + 1
         expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
@@ -806,175 +376,6 @@ def visualize_uncertainty(df, output_prefix='uncertainty'):
     print(f"  Saved: {diag_path}")
     plt.close(fig_diag)
     
-    # ===== 4. Visualization: "When NOT to Trust Engines" =====
-    print("\nGenerating 'When NOT to Trust Engines' visualization...")
-    
-    fig, axes = plt.subplots(2, 2, figsize=(14, 12))
-    fig.suptitle('MoNIG Identifies When NOT to Trust Engines', fontsize=16, fontweight='bold')
-    
-    expert_names = ['GNINA', 'BIND', 'flowdock', 'DynamicBind']
-    colors_expert = ['coral', 'skyblue', 'lightgreen', 'orange', 'purple', 'pink', 'cyan', 'yellow']
-    
-    # Calculate thresholds
-    error_thresholds = {}
-    epistemic_thresholds = {}
-    for j in range(num_experts):
-        expert_num = j + 1
-        error_thresholds[j] = df[f'Expert{expert_num}_Error'].median()
-        epistemic_thresholds[j] = df[f'Expert{expert_num}_Epistemic'].quantile(0.75)
-    monig_high_epistemic_thresh = df['MoNIG_Epistemic'].quantile(0.75)
-    
-    # Plot 1: Expert Error vs Epistemic (highlight untrustworthy cases)
-    ax1 = axes[0, 0]
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        
-        # All points
-        ax1.scatter(df[f'Expert{expert_num}_Epistemic'], df[f'Expert{expert_num}_Error'],
-                   alpha=0.3, s=15, color=colors_expert[j], label=f'{expert_name} (all)')
-        
-        # Untrustworthy cases (wrong + high epistemic)
-        wrong_mask = df[f'Expert{expert_num}_Error'] > error_thresholds[j]
-        high_epistemic_mask = df[f'Expert{expert_num}_Epistemic'] > epistemic_thresholds[j]
-        untrustworthy = df[wrong_mask & high_epistemic_mask]
-        
-        if len(untrustworthy) > 0:
-            ax1.scatter(untrustworthy[f'Expert{expert_num}_Epistemic'], 
-                       untrustworthy[f'Expert{expert_num}_Error'],
-                       alpha=0.8, s=50, color=colors_expert[j], 
-                       marker='X', edgecolors='red', linewidths=1.5,
-                       label=f'{expert_name} (untrustworthy)')
-    
-    ax1.axhline(y=df['MoNIG_Error'].median(), color='gray', linestyle='--', alpha=0.5, label='Median Error')
-    ax1.axvline(x=monig_high_epistemic_thresh, color='gray', linestyle='--', alpha=0.5, label='High Epistemic')
-    ax1.set_xlabel('Expert Epistemic Uncertainty')
-    ax1.set_ylabel('Expert Prediction Error')
-    ax1.set_title('Expert Error vs Epistemic Uncertainty\n(X = Untrustworthy Cases)')
-    ax1.legend(fontsize=8)
-    ax1.grid(alpha=0.3)
-    
-    # Plot 2: MoNIG Epistemic for Untrustworthy Expert Cases
-    ax2 = axes[0, 1]
-    all_untrustworthy_indices = set()
-    for j in range(num_experts):
-        expert_num = j + 1
-        wrong_mask = df[f'Expert{expert_num}_Error'] > error_thresholds[j]
-        high_epistemic_mask = df[f'Expert{expert_num}_Epistemic'] > epistemic_thresholds[j]
-        untrustworthy = df[wrong_mask & high_epistemic_mask]
-        if len(untrustworthy) > 0:
-            all_untrustworthy_indices.update(untrustworthy.index)
-    
-    if len(all_untrustworthy_indices) > 0:
-        all_untrustworthy_df = df.loc[list(all_untrustworthy_indices)]
-        trustworthy_df = df[~df.index.isin(all_untrustworthy_indices)]
-        
-        ax2.scatter(trustworthy_df['MoNIG_Epistemic'], trustworthy_df['MoNIG_Error'],
-                   alpha=0.3, s=15, color='lightblue', label='Trustworthy cases')
-        ax2.scatter(all_untrustworthy_df['MoNIG_Epistemic'], all_untrustworthy_df['MoNIG_Error'],
-                   alpha=0.8, s=50, color='red', marker='X', edgecolors='darkred', linewidths=1.5,
-                   label='Expert untrustworthy cases')
-        
-        ax2.axvline(x=monig_high_epistemic_thresh, color='gray', linestyle='--', alpha=0.5, 
-                   label=f'High Epistemic ({monig_high_epistemic_thresh:.3f})')
-        
-        # Count how many untrustworthy cases MoNIG correctly identifies
-        correctly_identified = all_untrustworthy_df[
-            all_untrustworthy_df['MoNIG_Epistemic'] > monig_high_epistemic_thresh
-        ]
-        success_rate = len(correctly_identified) / len(all_untrustworthy_df) * 100
-        
-        ax2.set_xlabel('MoNIG Epistemic Uncertainty')
-        ax2.set_ylabel('MoNIG Prediction Error')
-        ax2.set_title(f'MoNIG Response to Untrustworthy Experts\n({success_rate:.1f}% correctly identified)')
-        ax2.legend(fontsize=8)
-        ax2.grid(alpha=0.3)
-    else:
-        ax2.text(0.5, 0.5, 'No untrustworthy cases found', 
-                ha='center', va='center', transform=ax2.transAxes)
-        ax2.set_title('MoNIG Response to Untrustworthy Experts')
-    
-    # Plot 3: Per-expert breakdown
-    ax3 = axes[1, 0]
-    expert_success_rates = []
-    expert_labels = []
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        
-        wrong_mask = df[f'Expert{expert_num}_Error'] > error_thresholds[j]
-        high_epistemic_mask = df[f'Expert{expert_num}_Epistemic'] > epistemic_thresholds[j]
-        untrustworthy = df[wrong_mask & high_epistemic_mask]
-        
-        if len(untrustworthy) > 0:
-            monig_correct = untrustworthy[untrustworthy['MoNIG_Epistemic'] > monig_high_epistemic_thresh]
-            success_rate = len(monig_correct) / len(untrustworthy) * 100
-            expert_success_rates.append(success_rate)
-            expert_labels.append(f'{expert_name}\n(n={len(untrustworthy)})')
-        else:
-            expert_success_rates.append(0)
-            expert_labels.append(f'{expert_name}\n(n=0)')
-    
-    bars = ax3.bar(expert_labels, expert_success_rates, color=colors_expert[:num_experts])
-    ax3.set_ylabel('Success Rate (%)')
-    ax3.set_title('MoNIG Success Rate: Identifying Untrustworthy Experts')
-    ax3.set_ylim([0, 105])
-    ax3.grid(axis='y', alpha=0.3)
-    for bar in bars:
-        height = bar.get_height()
-        ax3.text(bar.get_x() + bar.get_width()/2., height,
-                f'{height:.1f}%', ha='center', va='bottom', fontweight='bold')
-    
-    # Plot 4: Example cases table visualization
-    ax4 = axes[1, 1]
-    ax4.axis('off')
-    
-    # Collect top examples from each expert
-    example_text = "Top Examples: Expert Wrong + High Epistemic → MoNIG Also Uncertain\n\n"
-    
-    for j in range(num_experts):
-        expert_num = j + 1
-        expert_name = expert_names[j] if j < len(expert_names) else f'Expert {expert_num}'
-        
-        wrong_mask = df[f'Expert{expert_num}_Error'] > error_thresholds[j]
-        high_epistemic_mask = df[f'Expert{expert_num}_Epistemic'] > epistemic_thresholds[j]
-        untrustworthy = df[wrong_mask & high_epistemic_mask].copy()
-        
-        if len(untrustworthy) > 0:
-            # Sort by error and epistemic
-            untrustworthy_sorted = untrustworthy.sort_values(
-                by=[f'Expert{expert_num}_Error', f'Expert{expert_num}_Epistemic'], 
-                ascending=False
-            ).head(2)  # Top 2 examples
-            
-            example_text += f"\n{expert_name}:\n"
-            for idx, row in untrustworthy_sorted.iterrows():
-                example_text += f"  • {row['ComplexID']}: "
-                example_text += f"True={row['True_Affinity']:.2f}, "
-                example_text += f"{expert_name}={row[f'Expert{expert_num}_Prediction']:.2f} "
-                example_text += f"(err={row[f'Expert{expert_num}_Error']:.2f}, "
-                example_text += f"epi={row[f'Expert{expert_num}_Epistemic']:.3f}) → "
-                example_text += f"MoNIG epi={row['MoNIG_Epistemic']:.3f}\n"
-    
-    ax4.text(0.05, 0.95, example_text, transform=ax4.transAxes,
-            fontsize=9, verticalalignment='top', family='monospace',
-            bbox=dict(boxstyle='round', facecolor='wheat', alpha=0.5))
-    
-    plt.tight_layout()
-    
-    # Save the figure
-    untrustworthy_path = output_dir / f'{stem}_untrustworthy_engines.png'
-    plt.savefig(untrustworthy_path, dpi=300, bbox_inches='tight')
-    plt.close()
-    print(f"  Saved: {untrustworthy_path}")
-
-    # ===== 5. Uncertainty as Risk Estimator =====
-    print("\nGenerating Uncertainty as Risk Estimator plot...")
-    try:
-        plot_uncertainty_as_risk_estimator(df, output_dir, stem)
-    except Exception as e:
-        print(f"  Skipped risk estimator plot: {e}")
-    
     print(f"\nAll visualizations saved under: {output_dir.resolve()}")
 
 
@@ -986,14 +387,20 @@ if __name__ == '__main__':
                        help='Path to inference results CSV (default: test_inference_results.csv from test split)')
     parser.add_argument('--output_prefix', type=str, default='test_uncertainty',
                        help='Prefix for output files (default: test_uncertainty)')
-    
+    parser.add_argument('--engine_names', type=str, nargs='+', default=None, metavar='NAME',
+                       help='Engine display names for plot labels (default: auto-detected from '
+                            'the inference sidecar, else the default engine names)')
+
     args = parser.parse_args()
-    
+
+    # Resolve engine names: explicit override, else the inference sidecar.
+    engine_names = args.engine_names if args.engine_names else load_engine_names(args.csv)
+
     # Run analysis
-    df, metrics = analyze_uncertainty(args.csv)
+    df, metrics = analyze_uncertainty(args.csv, engine_names=engine_names)
 
     # Create visualizations
-    visualize_uncertainty(df, args.output_prefix)
+    visualize_uncertainty(df, args.output_prefix, engine_names=engine_names)
     
     base = Path(args.output_prefix)
     stem = base.name
@@ -1003,14 +410,9 @@ if __name__ == '__main__':
     print("Uncertainty analysis complete!")
     print("="*80)
     print("\nGenerated directories/files:")
-    print(f"  • {output_dir} ->")
+    print(f"  - {output_dir} ->")
     print(f"      - {stem}_uct_calibration.png")
     print(f"      - {stem}_uct_intervals.png")
-    print(f"      - {stem}_uct_intervals_ordered.png")
-    print(f"      - {stem}_uct_confidence_band.png")
-    print(f"      - {stem}_custom_analysis.png")
     print(f"      - {stem}_expert_stats.png")
-    print(f"      - {stem}_untrustworthy_engines.png")
-    print(f"      - {stem}_uncertainty_risk_estimator.png")
     print("="*80)
 

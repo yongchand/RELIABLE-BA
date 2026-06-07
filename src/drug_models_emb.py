@@ -1604,3 +1604,34 @@ class DrugDiscoveryLearnedWeightEnsemble(nn.Module):
         std = torch.sqrt(weighted_var + noise)
 
         return mean, std
+
+
+# Single source of truth for the selectable model types. Shared by training,
+# inference, and the main.py CLI so the available choices stay consistent.
+# Add a new model here (and its construction branch in train/inference) to expose it.
+MODEL_TYPES = [
+    # Main model
+    'MoNIG',
+    # MoNIG ablation variants
+    'MoNIG_NoReliabilityScaling',
+    'MoNIG_UniformReliability',
+    'MoNIG_NoContextReliability',
+    'MoNIG_UniformWeightAggregation',
+    'MoNIG_ScoresOnlyReliability',
+    # Evidential / probabilistic baselines
+    'NIG',
+    'Gaussian',
+    'Baseline',
+    # Uncertainty-quantification baselines
+    'DeepEnsemble',
+    'MCDropout',
+    'SoftmaxMoE',
+    'DeepEnsembleMVE',
+    'SVGP',
+    'SWAG',
+    # Heuristic / ensemble baselines
+    'ConsensusScoring',
+    'EnsembleScoring',
+    'Stacking',
+    'LearnedWeightEnsemble',
+]

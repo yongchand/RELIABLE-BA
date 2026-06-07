@@ -85,6 +85,21 @@ The train/validation/test split is defined by the ID lists in `data/`. If those 
 absent, an automatic split by `ComplexID` is derived from `--split_ratios` and `--seed`
 (see `python main.py train --help`).
 
+# Engines
+
+The engine-prediction columns come from four external docking/affinity tools:
+
+| Engine | Repository |
+| --- | --- |
+| GNINA | https://github.com/gnina/gnina |
+| BIND | https://github.com/Chokyotager/BIND |
+| FlowDock | https://github.com/BioinfoMachineLearning/FlowDock |
+| DynamicBind | https://github.com/luwei0917/DynamicBind |
+
+You generate these predictions with the tools above and place them in the engine-score
+columns of your input CSV. **Step-by-step instructions for running each engine will be
+included in a future version of this repository.**
+
 # License
 
 MIT License
